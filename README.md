@@ -17,6 +17,7 @@ blackbox pw gen 20                 # криптостойкий пароль
 blackbox pw gen --words 5          # passphrase (4 слова × 11 бит + сепаратор)
 blackbox gen sol --n 3 --save mykeys   # 3 кошелька Solana из одной мнемоники, в vault
 blackbox gen eth --mnemonic --strength 24  # мнемоника 24 слова (256 бит)
+blackbox gen ssh --name myvps --out ~/.ssh/id_ed25519_myvps --save vps  # SSH-ключ ed25519
 blackbox key <hex|base58|base64|[байты]|мнемоника>  # конвертер форматов
 blackbox store ls                  # список записей (секреты скрыты)
 blackbox store get gmail --reveal  # показать секрет

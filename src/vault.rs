@@ -247,6 +247,8 @@ fn is_sensitive_field(label: &str) -> bool {
         "секрет",
         "seed",
         "приватн",
+        "private",
+        "openssh",
         "wif",
         "hex",
         "base58",

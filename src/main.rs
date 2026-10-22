@@ -4,6 +4,7 @@
 mod bip32;
 mod convert;
 mod password;
+mod ssh;
 mod vault;
 mod wallet;
 mod wordlist;
@@ -26,6 +27,7 @@ use colored::Colorize;
        \x20 blackbox pw gen 24\n\
        \x20 blackbox gen sol --n 3 --save mykeys\n\
        \x20 blackbox gen eth --mnemonic --strength 24\n\
+       \x20 blackbox gen ssh --name myvps --out ~/.ssh/id_ed25519_myvps --save vps\n\
        \x20 blackbox key <приватник>\n\
        \x20 blackbox store ls\n"
 )]
@@ -41,7 +43,7 @@ enum Command {
         #[command(subcommand)]
         action: PwAction,
     },
-    /// Генерация крипто-ключей: sol | btc | eth | key
+    /// Генерация крипто-ключей: sol | btc | eth | ssh | key
     Gen {
         #[command(subcommand)]
         coin: GenAction,
@@ -132,6 +134,25 @@ struct GenOpts {
     only_mnemonic: bool,
 }
 
+#[derive(clap::Args)]
+struct SshOpts {
+    /// Сколько ключей сгенерировать
+    #[arg(short, long, default_value_t = 1)]
+    n: usize,
+    /// Имя/комментарий (сервер, назначение) — в публичном ключе и именах записей
+    #[arg(long, default_value = "blackbox")]
+    name: String,
+    /// Записать приватный ключ в файл (+ .pub). Существующий файл не перезаписывается
+    #[arg(long, value_name = "PATH")]
+    out: Option<String>,
+    /// Сохранить в хранилище (имя или префикс: name, name-2, ...)
+    #[arg(long, value_name = "NAME")]
+    save: Option<String>,
+    /// Скопировать публичный ключ в буфер обмена (для authorized_keys)
+    #[arg(short, long)]
+    copy: bool,
+}
+
 #[derive(Subcommand)]
 enum GenAction {
     /// Solana (ed25519): pubkey, секрет base58, seed, id.json
@@ -140,6 +161,8 @@ enum GenAction {
     Btc(GenOpts),
     /// Ethereum: приватник + адрес с EIP-55 checksum
     Eth(GenOpts),
+    /// SSH-ключи (ed25519): PEM-файлы для ~/.ssh и/или сохранение в хранилище
+    Ssh(SshOpts),
     /// Просто случайные байты (seed/секрет) во всех форматах
     Key {
         /// Длина в байтах
@@ -159,7 +182,7 @@ enum StoreAction {
     Add {
         /// Имя записи
         name: String,
-        /// Тип: password | sol | btc | eth | note | key
+        /// Тип: password | sol | btc | eth | ssh | note | key
         #[arg(long, default_value = "password")]
         kind: String,
         /// Значение секрета (если не указан — спросит)
@@ -335,6 +358,7 @@ fn cmd_gen(action: GenAction) -> Result<()> {
         GenAction::Sol(o) => wallet::generate("sol", o)?,
         GenAction::Btc(o) => wallet::generate("btc", o)?,
         GenAction::Eth(o) => wallet::generate("eth", o)?,
+        GenAction::Ssh(o) => ssh::cmd_ssh(o)?,
         GenAction::Key { len, save } => wallet::generate_raw_key(len, save)?,
     }
     Ok(())
