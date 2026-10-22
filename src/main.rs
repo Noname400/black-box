@@ -3,9 +3,12 @@
 
 mod bip32;
 mod convert;
+#[allow(dead_code)]
 mod menu;
 mod password;
 mod ssh;
+#[allow(dead_code)]
+mod tui;
 mod vault;
 mod wallet;
 mod wordlist;
@@ -235,7 +238,7 @@ enum StoreAction {
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
-        None => menu::run(),
+        None => tui::run(),
         Some(Command::Pw { action }) => cmd_pw(action),
         Some(Command::Gen { coin }) => cmd_gen(coin),
         Some(Command::Key {
