@@ -210,6 +210,15 @@ fn write_private_file(path: &PathBuf, pem: &str) -> Result<()> {
     Ok(())
 }
 
+fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Ok(h) = std::env::var("HOME") {
+            return PathBuf::from(h).join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
 pub fn cmd_ssh(o: SshOpts) -> Result<()> {
     let n = o.n.clamp(1, 20);
     if o.out.is_none() && o.save.is_none() {
@@ -244,9 +253,9 @@ pub fn cmd_ssh(o: SshOpts) -> Result<()> {
 
         if let Some(base) = &o.out {
             let path = if n > 1 {
-                PathBuf::from(format!("{base}-{}", i + 1))
+                expand_tilde(&format!("{base}-{}", i + 1))
             } else {
-                PathBuf::from(base)
+                expand_tilde(base)
             };
             write_private_file(&path, &kp.private_pem)?;
             let pub_path = path.with_extension("pub");
@@ -398,5 +407,14 @@ mod tests {
         assert!(fpr_out.contains(&kp.fingerprint), "fpr mismatch: {fpr_out}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_tilde_uses_home() {
+        let p = expand_tilde("~/.ssh/id_test");
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(p, PathBuf::from(home).join(".ssh/id_test"));
+        assert_eq!(expand_tilde("/tmp/x"), PathBuf::from("/tmp/x"));
+        assert_eq!(expand_tilde("rel/x"), PathBuf::from("rel/x"));
     }
 }
