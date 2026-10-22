@@ -3,6 +3,7 @@
 
 mod bip32;
 mod convert;
+mod menu;
 mod password;
 mod ssh;
 mod vault;
@@ -17,16 +18,18 @@ use colored::Colorize;
 #[command(
     name = "blackbox",
     version,
-    about = "🖤  black-box — генератор паролей и крипто-ключей с зашифрованным хранилищем",
-    long_about = "🖤  black-box — консольный генератор:\n\
-       • обычных паролей и passphrase (для браузера и личных нужд)\n\
-       • крипто-ключей Solana / Bitcoin / Ethereum (можно из мнемоники)\n\
-       • конвертер приватников между форматами: base58, hex, bytes (id.json), base64, WIF, адреса\n\
-       • зашифрованное хранилище-память ~/.blackbox (доступно из любой папки)\n\n\
-       Примеры:\n\
+    about = "🖤  black-box — интерактивный менеджер паролей, ключей и SSH-доступа",
+    long_about = "🖤  black-box — без аргументов открывается ИНТЕРАКТИВНОЕ меню (основной режим):\n\
+       \x20 blackbox        ← пароли, кошельки, SSH-ключи, хранилище — всё через вопросы\n\n\
+       В меню:\n\
+       • пароли и passphrase (для браузера и личных нужд)\n\
+       • крипто-ключи Solana / Bitcoin / Ethereum (можно из мнемоники)\n\
+       • SSH-ключи ed25519 для доступа на серверы\n\
+       • конвертер приватников: base58, hex, bytes (id.json), base64, WIF, адреса\n\
+       • зашифрованное хранилище-память ~/.blackbox (секреты спрашиваются скрытно)\n\n\
+       Для скриптов эквивалентны параметры:\n\
        \x20 blackbox pw gen 24\n\
        \x20 blackbox gen sol --n 3 --save mykeys\n\
-       \x20 blackbox gen eth --mnemonic --strength 24\n\
        \x20 blackbox gen ssh --name myvps --out ~/.ssh/id_ed25519_myvps --save vps\n\
        \x20 blackbox key <приватник>\n\
        \x20 blackbox store ls\n"
@@ -232,11 +235,7 @@ enum StoreAction {
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
-        None => {
-            let _ = Cli::command().print_help();
-            println!();
-            Ok(())
-        }
+        None => menu::run(),
         Some(Command::Pw { action }) => cmd_pw(action),
         Some(Command::Gen { coin }) => cmd_gen(coin),
         Some(Command::Key {
