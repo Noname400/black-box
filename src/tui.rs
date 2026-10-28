@@ -95,8 +95,8 @@ fn rows() -> Vec<Row> {
         item!(
             Kind::Wallet,
             "Кошелёк SOL / BTC / ETH",
-            "Крипто-ключи по стандартам BIP32/BIP44 и SLIP-10, в том числе из новой BIP39-мнемоники.",
-            "←→ число ключей · c монета · m мнемоника · s слов · enter"
+            "Крипто-ключи по стандартам BIP32/BIP44 и SLIP-10, в том числе из новой BIP39-мнемоники. Имя сохранит их в хранилище — потом смотри в «Записях хранилища».",
+            "←→ число ключей · c монета · m мнемоника · s слов · enter — имя для сохранения"
         ),
         item!(
             Kind::Ssh,
@@ -230,6 +230,7 @@ struct VaultState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
     SshName,
+    WalletName,
     AddName,
     AddSecret,
     AddNote,
@@ -586,20 +587,15 @@ impl App {
         match kind {
             Kind::Pw => self.gen_password(),
             Kind::Wallet => {
-                let coin = ["sol", "btc", "eth"][self.settings.coin.min(2)];
-                let mut args = vec![
-                    "gen".to_string(),
-                    coin.to_string(),
-                    "--n".to_string(),
-                    self.settings.wallet_count.to_string(),
-                ];
-                if self.settings.wallet_mnemonic {
-                    args.push("--mnemonic".into());
-                    args.push("--strength".into());
-                    args.push(self.settings.strength.to_string());
-                }
-                self.clear_result();
-                self.run_and_show(args, None);
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::WalletName,
+                    label: "сохранить в хранилище? имя (пусто = только показать)",
+                    value: String::new(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
             }
             Kind::Ssh => {
                 self.popup = Popup::Input(InputState {
@@ -773,6 +769,29 @@ impl App {
                     self.master = Some(st.value);
                     self.clear_result();
                     self.run_and_show(vec!["store".into(), "init".into()], None);
+                }
+            }
+            Flow::WalletName => {
+                let coin = ["sol", "btc", "eth"][self.settings.coin.min(2)];
+                let mut args = vec![
+                    "gen".to_string(),
+                    coin.to_string(),
+                    "--n".to_string(),
+                    self.settings.wallet_count.to_string(),
+                ];
+                if self.settings.wallet_mnemonic {
+                    args.push("--mnemonic".into());
+                    args.push("--strength".into());
+                    args.push(self.settings.strength.to_string());
+                }
+                let save = st.value.trim().to_string();
+                self.clear_result();
+                if save.is_empty() {
+                    self.run_and_show(args, None);
+                } else {
+                    args.push("--save".into());
+                    args.push(save);
+                    self.run_store(args, None, false);
                 }
             }
             Flow::AddName => {
