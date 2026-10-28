@@ -85,6 +85,9 @@ pub fn generate(coin: &str, opts: GenOpts) -> Result<()> {
             if let Some(p) = &phrase {
                 fields.push(("🔑 мнемоника BIP39".to_string(), p.clone()));
             }
+            if !opts.note.trim().is_empty() {
+                fields.push(("note".to_string(), opts.note.trim().to_string()));
+            }
             vault::add_entry(&name, &info.kind, &info.secret, &fields)?;
             saved.push(name);
         }
@@ -112,7 +115,7 @@ fn random_secret(coin: &str) -> Result<[u8; 32]> {
 }
 
 /// Просто случайные байты во всех форматах (универсальный секрет/seed).
-pub fn generate_raw_key(len: usize, save: Option<String>) -> Result<()> {
+pub fn generate_raw_key(len: usize, save: Option<String>, note: String) -> Result<()> {
     if !(16..=64).contains(&len) {
         anyhow::bail!("длина должна быть 16..=64 байт");
     }
@@ -130,6 +133,10 @@ pub fn generate_raw_key(len: usize, save: Option<String>) -> Result<()> {
     }
     println!("{}", "━".repeat(62).bright_black());
     if let Some(name) = save {
+        let mut fields = fields.clone();
+        if !note.trim().is_empty() {
+            fields.push(("note".to_string(), note.trim().to_string()));
+        }
         vault::add_entry(&name, "key", &fields[0].1, &fields)?;
         eprintln!("{}", format!("  💾 сохранено в хранилище: {name}").dimmed());
     }

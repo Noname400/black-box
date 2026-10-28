@@ -89,7 +89,7 @@ fn rows() -> Vec<Row> {
         item!(
             Kind::Pw,
             "Пароль",
-            "Криптостойкий пароль. Настроить длину и набор символов можно прямо здесь, passphrase — слова BIP39.",
+            "Криптостойкий пароль. Настроить длину и набор символов можно прямо здесь, passphrase — слова BIP39. После генерации спросит имя и комментарий для сохранения.",
             "←→ длина · s спецсимволы · d цифры · u заглавные · p passphrase · enter"
         ),
         item!(
@@ -114,8 +114,8 @@ fn rows() -> Vec<Row> {
         item!(
             Kind::Vault,
             "Записи хранилища",
-            "Браузер сохранённых паролей и ключей: заметки, секрет по запросу, копирование, удаление.",
-            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, d — удалить"
+            "Браузер сохранённых паролей и ключей: заметки, секрет по запросу, копирование, удаление, фильтр и бэкап.",
+            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, d — удалить, / — фильтр, b — бэкап"
         ),
         item!(
             Kind::StoreAdd,
@@ -225,18 +225,41 @@ struct VaultState {
     selected: usize,
     reveal: bool,
     loaded: bool,
+    filter: String,
+}
+
+impl VaultState {
+    fn visible(&self) -> Vec<&VEntry> {
+        let f = self.filter.trim().to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| {
+                f.is_empty()
+                    || e.name.to_lowercase().contains(&f)
+                    || e.kind.to_lowercase().contains(&f)
+                    || e.note.to_lowercase().contains(&f)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GenKind {
+    Pw,
+    Wallet,
+    Ssh,
+    Seed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flow {
-    SshName,
-    WalletName,
+    GenName,
+    GenNote,
     AddName,
     AddSecret,
     AddNote,
-    SaveName,
-    SaveNote,
     Search,
+    Filter,
     RmName,
     InitPass,
     ConvertKey,
@@ -292,6 +315,7 @@ pub struct App {
     result: Vec<(Tone, String)>,
     result_scroll: usize,
     password: Option<String>,
+    gen_pending: Option<GenKind>,
     settings: Settings,
     vault: VaultState,
     master: Option<String>,
@@ -311,6 +335,7 @@ impl App {
             result: Vec::new(),
             result_scroll: 0,
             password: None,
+            gen_pending: None,
             settings: Settings::default(),
             vault: VaultState::default(),
             master: None,
@@ -419,7 +444,7 @@ impl App {
     fn on_key_home(&mut self, term: &mut Term, key: KeyEvent) -> Result<()> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('s') {
-            self.start_save();
+            self.start_gen(GenKind::Pw);
             return Ok(());
         }
         match key.code {
@@ -485,16 +510,36 @@ impl App {
     }
 
     fn on_key_vault(&mut self, key: KeyEvent) -> Result<()> {
+        let visible_len = self.vault.visible().len();
         match key.code {
             KeyCode::Char('q') => self.running = false,
             KeyCode::Esc => {
-                self.screen = Screen::Home;
-                self.clear_result();
+                if self.vault.filter.is_empty() {
+                    self.screen = Screen::Home;
+                    self.clear_result();
+                } else {
+                    self.vault.filter.clear();
+                    self.vault.selected = 0;
+                }
+            }
+            KeyCode::Char('/') => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::Filter,
+                    label: "фильтр по имени/типу/комментарию (пусто = сбросить)",
+                    value: self.vault.filter.clone(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
+            }
+            KeyCode::Char('b') => {
+                self.run_and_show(vec!["store".into(), "backup".into()], None);
+                self.status = "✓ бэкап создан (см. <хранилище>/backups)".into();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if !self.vault.entries.is_empty() {
-                    self.vault.selected =
-                        (self.vault.selected + 1).min(self.vault.entries.len() - 1);
+                if visible_len > 0 {
+                    self.vault.selected = (self.vault.selected + 1).min(visible_len - 1);
                     self.vault.reveal = false;
                 }
             }
@@ -507,7 +552,7 @@ impl App {
             }
             KeyCode::Char('c') => self.copy_selected(),
             KeyCode::Char('d') => {
-                if let Some(e) = self.vault.entries.get(self.vault.selected) {
+                if let Some(e) = self.vault.visible().get(self.vault.selected) {
                     let name = e.name.clone();
                     self.popup = Popup::Confirm(ConfirmState {
                         title: format!("удалить запись «{name}»? enter/y — да, esc — нет"),
@@ -522,7 +567,8 @@ impl App {
     }
 
     fn copy_selected(&mut self) {
-        let Some(e) = self.vault.entries.get(self.vault.selected) else {
+        let visible = self.vault.visible();
+        let Some(e) = visible.get(self.vault.selected) else {
             return;
         };
         let (secret, name) = (e.secret.clone(), e.name.clone());
@@ -586,38 +632,9 @@ impl App {
         };
         match kind {
             Kind::Pw => self.gen_password(),
-            Kind::Wallet => {
-                self.popup = Popup::Input(InputState {
-                    flow: Flow::WalletName,
-                    label: "сохранить в хранилище? имя (пусто = только показать)",
-                    value: String::new(),
-                    secret: false,
-                    name: String::new(),
-                    note: String::new(),
-                    secret_value: String::new(),
-                });
-            }
-            Kind::Ssh => {
-                self.popup = Popup::Input(InputState {
-                    flow: Flow::SshName,
-                    label: "имя/назначение сервера (enter = vps)",
-                    value: String::new(),
-                    secret: false,
-                    name: String::new(),
-                    note: String::new(),
-                    secret_value: String::new(),
-                });
-            }
-            Kind::Seed => {
-                let args = vec![
-                    "gen".to_string(),
-                    "key".to_string(),
-                    "--len".to_string(),
-                    self.settings.seed_len.to_string(),
-                ];
-                self.clear_result();
-                self.run_and_show(args, None);
-            }
+            Kind::Wallet => self.start_gen(GenKind::Wallet),
+            Kind::Ssh => self.start_gen(GenKind::Ssh),
+            Kind::Seed => self.start_gen(GenKind::Seed),
             Kind::Convert => {
                 self.popup = Popup::Input(InputState {
                     flow: Flow::ConvertKey,
@@ -691,14 +708,21 @@ impl App {
         });
     }
 
-    fn start_save(&mut self) {
-        if self.password.is_none() {
+    fn start_gen(&mut self, kind: GenKind) {
+        if kind == GenKind::Pw && self.password.is_none() {
             self.status = "⚠ сначала сгенерируй пароль (enter)".into();
             return;
         }
+        self.gen_pending = Some(kind);
+        let label = match kind {
+            GenKind::Pw => "сохранить пароль? имя записи (пусто = не сохранять)",
+            GenKind::Wallet => "имя для сохранения в хранилище (пусто = только показать)",
+            GenKind::Ssh => "имя ключа/сервера (файл ~/.ssh/keys/<имя>.pk)",
+            GenKind::Seed => "имя для сохранения (пусто = только показать)",
+        };
         self.popup = Popup::Input(InputState {
-            flow: Flow::SaveName,
-            label: "название записи (например, gmail)",
+            flow: Flow::GenName,
+            label,
             value: String::new(),
             secret: false,
             name: String::new(),
@@ -707,27 +731,147 @@ impl App {
         });
     }
 
-    fn submit_input(&mut self, st: InputState) -> Result<()> {
-        match st.flow {
-            Flow::SshName => {
-                let name = if st.value.trim().is_empty() {
+    fn generate(&mut self, kind: GenKind, name: String, note: String) {
+        let save = !name.trim().is_empty();
+        match kind {
+            GenKind::Pw => {
+                if !save {
+                    self.status = "пароль показан, но не сохранён".into();
+                    return;
+                }
+                let secret = self.password.clone().unwrap_or_default();
+                if secret.is_empty() {
+                    self.status = "⚠ нечего сохранять".into();
+                    return;
+                }
+                let args = vec![
+                    "store".to_string(),
+                    "add".to_string(),
+                    name,
+                    "--kind".to_string(),
+                    "password".to_string(),
+                    "--note".to_string(),
+                    note,
+                    "--secret-stdin".to_string(),
+                ];
+                self.run_store(args, Some(secret), false);
+            }
+            GenKind::Wallet => {
+                let coin = ["sol", "btc", "eth"][self.settings.coin.min(2)];
+                let mut args = vec![
+                    "gen".to_string(),
+                    coin.to_string(),
+                    "--n".to_string(),
+                    self.settings.wallet_count.to_string(),
+                ];
+                if self.settings.wallet_mnemonic {
+                    args.push("--mnemonic".into());
+                    args.push("--strength".into());
+                    args.push(self.settings.strength.to_string());
+                }
+                self.clear_result();
+                if save {
+                    args.push("--save".into());
+                    args.push(name);
+                    args.push("--note".into());
+                    args.push(note);
+                    self.run_store(args, None, false);
+                } else {
+                    self.run_and_show(args, None);
+                }
+            }
+            GenKind::Ssh => {
+                let name = if name.trim().is_empty() {
                     "vps".to_string()
                 } else {
-                    st.value.trim().to_string()
+                    name
                 };
                 let out = format!("~/.ssh/keys/{name}.pk");
+                let args = vec![
+                    "gen".to_string(),
+                    "ssh".to_string(),
+                    "--name".to_string(),
+                    name.clone(),
+                    "--out".to_string(),
+                    out,
+                    "--save".to_string(),
+                    name,
+                    "--note".to_string(),
+                    note,
+                ];
                 self.clear_result();
-                self.run_and_show(
-                    vec![
-                        "gen".into(),
-                        "ssh".into(),
-                        "--name".into(),
+                self.run_store(args, None, false);
+            }
+            GenKind::Seed => {
+                let mut args = vec![
+                    "gen".to_string(),
+                    "key".to_string(),
+                    "--len".to_string(),
+                    self.settings.seed_len.to_string(),
+                ];
+                self.clear_result();
+                if save {
+                    args.push("--save".into());
+                    args.push(name);
+                    args.push("--note".into());
+                    args.push(note);
+                    self.run_store(args, None, false);
+                } else {
+                    self.run_and_show(args, None);
+                }
+            }
+        }
+    }
+
+    fn submit_input(&mut self, st: InputState) -> Result<()> {
+        match st.flow {
+            Flow::GenName => {
+                let name = st.value.trim().to_string();
+                let Some(kind) = self.gen_pending else {
+                    return Ok(());
+                };
+                if kind == GenKind::Pw {
+                    if name.is_empty() {
+                        self.gen_pending = None;
+                        self.status = "пароль показан, но не сохранён".into();
+                    } else {
+                        self.popup = Popup::Input(InputState {
+                            flow: Flow::GenNote,
+                            label: "комментарий (например, личная почта) — можно пусто",
+                            value: String::new(),
+                            secret: false,
+                            name,
+                            note: String::new(),
+                            secret_value: st.secret_value,
+                        });
+                    }
+                } else if name.is_empty() && kind != GenKind::Ssh {
+                    self.gen_pending = None;
+                    self.generate(kind, String::new(), String::new());
+                } else {
+                    let name = if kind == GenKind::Ssh && name.is_empty() {
+                        "vps".to_string()
+                    } else {
+                        name
+                    };
+                    self.popup = Popup::Input(InputState {
+                        flow: Flow::GenNote,
+                        label: "комментарий к записи — можно пусто",
+                        value: String::new(),
+                        secret: false,
                         name,
-                        "--out".into(),
-                        out,
-                    ],
-                    None,
-                );
+                        note: String::new(),
+                        secret_value: st.secret_value,
+                    });
+                }
+            }
+            Flow::GenNote => {
+                let note = st.value.trim().to_string();
+                let Some(kind) = self.gen_pending else {
+                    return Ok(());
+                };
+                self.gen_pending = None;
+                self.generate(kind, st.name, note);
             }
             Flow::ConvertKey => {
                 let key = st.value.trim().to_string();
@@ -758,6 +902,11 @@ impl App {
                     });
                 }
             }
+            Flow::Filter => {
+                self.vault.filter = st.value.trim().to_string();
+                self.vault.selected = 0;
+                self.vault.reveal = false;
+            }
             Flow::InitPass => {
                 if st.value.len() < 8 {
                     self.status = "⚠ мастер-пароль короче 8 символов".into();
@@ -769,29 +918,6 @@ impl App {
                     self.master = Some(st.value);
                     self.clear_result();
                     self.run_and_show(vec!["store".into(), "init".into()], None);
-                }
-            }
-            Flow::WalletName => {
-                let coin = ["sol", "btc", "eth"][self.settings.coin.min(2)];
-                let mut args = vec![
-                    "gen".to_string(),
-                    coin.to_string(),
-                    "--n".to_string(),
-                    self.settings.wallet_count.to_string(),
-                ];
-                if self.settings.wallet_mnemonic {
-                    args.push("--mnemonic".into());
-                    args.push("--strength".into());
-                    args.push(self.settings.strength.to_string());
-                }
-                let save = st.value.trim().to_string();
-                self.clear_result();
-                if save.is_empty() {
-                    self.run_and_show(args, None);
-                } else {
-                    args.push("--save".into());
-                    args.push(save);
-                    self.run_store(args, None, false);
                 }
             }
             Flow::AddName => {
@@ -847,41 +973,6 @@ impl App {
                 self.clear_result();
                 self.vault.loaded = false;
                 self.run_store(args, stdin, true);
-            }
-            Flow::SaveName => {
-                let name = st.value.trim().to_string();
-                if name.is_empty() {
-                    self.status = "⚠ название не может быть пустым".into();
-                    self.popup = Popup::Input(InputState {
-                        value: String::new(),
-                        ..st
-                    });
-                } else {
-                    self.popup = Popup::Input(InputState {
-                        flow: Flow::SaveNote,
-                        label: "комментарий (например, личная почта) — можно пусто",
-                        value: String::new(),
-                        secret: false,
-                        name,
-                        note: String::new(),
-                        secret_value: st.secret_value,
-                    });
-                }
-            }
-            Flow::SaveNote => {
-                let args = vec![
-                    "store".to_string(),
-                    "add".to_string(),
-                    st.name.clone(),
-                    "--kind".to_string(),
-                    "password".to_string(),
-                    "--note".to_string(),
-                    st.value.trim().to_string(),
-                    "--secret-stdin".to_string(),
-                ];
-                self.clear_result();
-                self.vault.loaded = false;
-                self.run_store(args, Some(st.secret_value), true);
             }
         }
         Ok(())
@@ -1020,6 +1111,8 @@ impl App {
             "ctrl+s — сохранить в хранилище · c — копировать",
         );
         self.status = "✓ сгенерировано".into();
+        // сразу предлагаем сохранить: имя → комментарий
+        self.start_gen(GenKind::Pw);
     }
 
     fn exec(&self, args: Vec<String>, stdin_data: Option<String>) -> Result<Output> {
@@ -1434,14 +1527,18 @@ impl App {
             .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
             .split(area);
 
-        let items: Vec<ListItem> = if self.vault.entries.is_empty() {
+        let visible = self.vault.visible();
+        let items: Vec<ListItem> = if visible.is_empty() {
             vec![ListItem::new(Line::from(Span::styled(
-                "  пусто — нажми a, чтобы добавить",
+                if self.vault.entries.is_empty() {
+                    "  пусто — нажми a, чтобы добавить"
+                } else {
+                    "  ничего не найдено — esc сбросит фильтр"
+                },
                 Style::default().fg(DIM),
             )))]
         } else {
-            self.vault
-                .entries
+            visible
                 .iter()
                 .map(|e| {
                     ListItem::new(Line::from(vec![
@@ -1459,10 +1556,19 @@ impl App {
                 .collect()
         };
         let mut state = ListState::default();
-        if !self.vault.entries.is_empty() {
-            state.select(Some(self.vault.selected));
+        if !visible.is_empty() {
+            state.select(Some(self.vault.selected.min(visible.len() - 1)));
         }
-        let title = format!(" ЗАПИСИ · {} ", self.vault.entries.len());
+        let title = if self.vault.filter.is_empty() {
+            format!(" ЗАПИСИ · {} ", visible.len())
+        } else {
+            format!(
+                " ЗАПИСИ · {} из {} · фильтр: {} ",
+                visible.len(),
+                self.vault.entries.len(),
+                trunc(&self.vault.filter, 14)
+            )
+        };
         let list = List::new(items)
             .block(
                 Block::default()
@@ -1481,7 +1587,7 @@ impl App {
         f.render_stateful_widget(list, body[0], &mut state);
 
         let mut lines: Vec<Line> = Vec::new();
-        if let Some(e) = self.vault.entries.get(self.vault.selected) {
+        if let Some(e) = visible.get(self.vault.selected.min(visible.len().saturating_sub(1))) {
             lines.push(Line::from(Span::styled(
                 e.name.clone(),
                 Style::default().fg(PINK).add_modifier(Modifier::BOLD),
@@ -1527,7 +1633,7 @@ impl App {
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "enter/r — секрет · c — копировать · d — удалить · a — добавить",
+                "enter/r — секрет · c — копировать · d — удалить · a — добавить · / — фильтр · b — бэкап",
                 Style::default().fg(DIM),
             )));
         } else {
@@ -1570,7 +1676,7 @@ impl App {
             (Popup::Master(_), _) => "enter — разблокировать   esc — отмена",
             (Popup::Confirm(_), _) => "enter/y — да   esc — нет",
             (Popup::None, Screen::Vault) => {
-                "↑↓ выбор   enter — секрет   c — копировать   d — удалить   a — добавить   esc — назад"
+                "↑↓ выбор   r — секрет   c — копировать   d — удалить   a — добавить   / — фильтр   b — бэкап   esc — назад"
             }
             (Popup::None, Screen::Home) => {
                 "↑↓ выбор   ←→ параметр   enter — выполнить   ctrl+s — сохранить   q — выход"

@@ -67,6 +67,9 @@ enum Command {
         /// Сохранить результат в хранилище под именем
         #[arg(long, value_name = "NAME")]
         save: Option<String>,
+        /// Комментарий к записи в хранилище
+        #[arg(long, default_value = "")]
+        note: String,
         /// Прочитать ключ из stdin (не виден в ps и истории shell)
         #[arg(long)]
         stdin: bool,
@@ -138,6 +141,9 @@ struct GenOpts {
     /// Сохранить в хранилище (имя-префикс: будут name-1, name-2, ...)
     #[arg(long, value_name = "NAME")]
     save: Option<String>,
+    /// Комментарий к записи в хранилище (что это и зачем)
+    #[arg(long, default_value = "")]
+    note: String,
     /// Только мнемоника (без ключей)
     #[arg(long)]
     only_mnemonic: bool,
@@ -157,6 +163,9 @@ struct SshOpts {
     /// Сохранить в хранилище (имя или префикс: name, name-2, ...)
     #[arg(long, value_name = "NAME")]
     save: Option<String>,
+    /// Комментарий к записи в хранилище
+    #[arg(long, default_value = "")]
+    note: String,
     /// Скопировать публичный ключ в буфер обмена (для authorized_keys)
     #[arg(short, long)]
     copy: bool,
@@ -180,6 +189,9 @@ enum GenAction {
         /// Сохранить в хранилище под именем
         #[arg(long, value_name = "NAME")]
         save: Option<String>,
+        /// Комментарий к записи в хранилище
+        #[arg(long, default_value = "")]
+        note: String,
     },
 }
 
@@ -237,6 +249,8 @@ enum StoreAction {
         #[arg(long)]
         with_secrets: bool,
     },
+    /// Зашифрованный бэкап vault.blk (хранится 10 последних)
+    Backup,
     /// Сменить мастер-пароль
     Passwd,
 }
@@ -252,8 +266,9 @@ fn main() {
             coin,
             to,
             save,
+            note,
             stdin,
-        }) => cmd_key(&secret.join(" "), &coin, &to, save, stdin),
+        }) => cmd_key(&secret.join(" "), &coin, &to, save, &note, stdin),
         Some(Command::Store { action }) => cmd_store(action),
         Some(Command::Completions { shell }) => cmd_completions(&shell),
         Some(Command::Doctor) => cmd_doctor(),
@@ -368,7 +383,7 @@ fn cmd_gen(action: GenAction) -> Result<()> {
         GenAction::Btc(o) => wallet::generate("btc", o)?,
         GenAction::Eth(o) => wallet::generate("eth", o)?,
         GenAction::Ssh(o) => ssh::cmd_ssh(o)?,
-        GenAction::Key { len, save } => wallet::generate_raw_key(len, save)?,
+        GenAction::Key { len, save, note } => wallet::generate_raw_key(len, save, note)?,
     }
     Ok(())
 }
@@ -380,6 +395,7 @@ fn cmd_key(
     coin: &str,
     to: &str,
     save: Option<String>,
+    note: &str,
     from_stdin: bool,
 ) -> Result<()> {
     let owned;
@@ -403,7 +419,11 @@ fn cmd_key(
     let w = convert::inspect(input.trim(), coin)?;
     convert::print_wallet(&w, to);
     if let Some(name) = save {
-        vault::add_entry(&name, &w.kind, &w.secret, &w.fields)?;
+        let mut fields = w.fields.clone();
+        if !note.trim().is_empty() {
+            fields.push(("note".to_string(), note.trim().to_string()));
+        }
+        vault::add_entry(&name, &w.kind, &w.secret, &fields)?;
         eprintln!("{}", format!("  💾 сохранено в хранилище: {name}").dimmed());
     }
     Ok(())
@@ -452,6 +472,7 @@ fn cmd_store(action: StoreAction) -> Result<()> {
         StoreAction::Rm { name, yes } => vault::remove(&name, yes)?,
         StoreAction::Search { query } => vault::search(&query)?,
         StoreAction::Export { with_secrets } => vault::export(with_secrets)?,
+        StoreAction::Backup => vault::backup()?,
         StoreAction::Passwd => vault::change_master()?,
     }
     Ok(())

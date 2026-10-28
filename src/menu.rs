@@ -260,12 +260,14 @@ fn flow_wallet() -> Result<()> {
         let s = ask_text("сохранить в хранилище (имя-префикс, пусто = нет)", "");
         (!s.is_empty()).then_some(s)
     };
+    let note = ask_text("комментарий к записи (пусто = нет)", "");
     let o = GenOpts {
         n,
         mnemonic: from_mnemonic,
         strength,
         path: None,
         save,
+        note,
         only_mnemonic: false,
     };
     cmd_gen(match coin {
@@ -303,11 +305,13 @@ fn flow_ssh() -> Result<()> {
         None
     };
     let copy = ask_yes("скопировать публичный ключ (для authorized_keys)?");
+    let note = ask_text("комментарий к записи (пусто = нет)", "");
     cmd_gen(GenAction::Ssh(SshOpts {
         n,
         name,
         out,
         save,
+        note,
         copy,
     }))
 }
@@ -318,7 +322,8 @@ fn flow_raw_seed() -> Result<()> {
         let s = ask_text("сохранить в хранилище под именем (пусто = нет)", "");
         (!s.is_empty()).then_some(s)
     };
-    wallet::generate_raw_key(len, save)
+    let note = ask_text("комментарий к записи (пусто = нет)", "");
+    wallet::generate_raw_key(len, save, note)
 }
 
 fn flow_convert() -> Result<()> {

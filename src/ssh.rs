@@ -296,6 +296,7 @@ pub fn cmd_ssh(o: SshOpts) -> Result<()> {
                     kp.public_line.clone(),
                 ),
                 ("отпечаток SHA256".to_string(), kp.fingerprint.clone()),
+                ("note".to_string(), o.note.clone()),
             ];
             crate::vault::add_entry(&name, "ssh", &kp.private_pem, &fields)?;
             saved.push(name);

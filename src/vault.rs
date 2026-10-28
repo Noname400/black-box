@@ -30,21 +30,36 @@ pub struct Vault {
     pub entries: Vec<Entry>,
 }
 
-pub fn vault_path() -> PathBuf {
+/// Каталог хранилища: BLACKBOX_HOME (общий для всех) или ~/.blackbox.
+pub fn vault_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("BLACKBOX_HOME") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
     let home = dirs::home_dir().expect("no home dir");
-    home.join(".blackbox").join("vault.blk")
+    home.join(".blackbox")
+}
+
+pub fn vault_path() -> PathBuf {
+    vault_dir().join("vault.blk")
+}
+
+/// Общий каталог (BLACKBOX_HOME) — файлы 0660, чтобы читал второй пользователь.
+fn shared() -> bool {
+    std::env::var("BLACKBOX_HOME")
+        .map(|d| !d.trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn dir_ready() -> Result<()> {
-    let p = vault_path()
-        .parent()
-        .context("не удалось определить путь ~/.blackbox")?
-        .to_path_buf();
+    let p = vault_dir();
     std::fs::create_dir_all(&p)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+        let mode = if shared() { 0o770 } else { 0o700 };
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
     }
     Ok(())
 }
@@ -218,9 +233,57 @@ fn persist(vault: &Vault, password: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let mode = if shared() { 0o660 } else { 0o600 };
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
     }
     std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Бэкап: копия зашифрованного vault.blk в <vault>/backups (хранится 10 последних).
+/// Мастер-пароль не нужен — файл уже зашифрован тем же ключом.
+pub fn backup() -> Result<()> {
+    let path = vault_path();
+    if !path.exists() {
+        bail!("хранилище ещё не создано — сначала задай мастер-пароль: blackbox store init");
+    }
+    let dir = vault_dir().join("backups");
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if shared() { 0o770 } else { 0o700 };
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+    }
+    let ts = Local::now().format("%Y%m%d-%H%M%S");
+    let dst = dir.join(format!("vault-{ts}.blk"));
+    std::fs::copy(&path, &dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if shared() { 0o660 } else { 0o600 };
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
+    }
+    // ротация: 10 последних
+    let mut list: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().map(|e| e == "blk").unwrap_or(false))
+        .collect();
+    list.sort();
+    while list.len() > 10 {
+        if let Some(old) = list.first().cloned() {
+            let _ = std::fs::remove_file(old);
+            list.remove(0);
+        }
+    }
+    println!(
+        "{}",
+        format!(
+            "  ✓ зашифрованный бэкап: {} (мастер-пароль тот же)",
+            dst.display()
+        )
+        .green()
+    );
     Ok(())
 }
 
