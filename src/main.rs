@@ -33,7 +33,7 @@ use colored::Colorize;
        Для скриптов эквивалентны параметры:\n\
        \x20 blackbox pw gen 24\n\
        \x20 blackbox gen sol --n 3 --save mykeys\n\
-       \x20 blackbox gen ssh --name myvps --out ~/.ssh/id_ed25519_myvps --save vps\n\
+       \x20 blackbox gen ssh --name myvps --out ~/.ssh/keys/myvps.pk --save vps\n\
        \x20 blackbox key <приватник>\n\
        \x20 blackbox store ls\n"
 )]
@@ -67,6 +67,9 @@ enum Command {
         /// Сохранить результат в хранилище под именем
         #[arg(long, value_name = "NAME")]
         save: Option<String>,
+        /// Прочитать ключ из stdin (не виден в ps и истории shell)
+        #[arg(long)]
+        stdin: bool,
     },
     /// Зашифрованное хранилище (~/.blackbox) — память для паролей и ключей
     Store {
@@ -203,6 +206,9 @@ enum StoreAction {
         /// Заметка (не секрет)
         #[arg(long, default_value = "")]
         note: String,
+        /// Прочитать секрет из stdin (не виден в ps и истории shell)
+        #[arg(long)]
+        secret_stdin: bool,
     },
     /// Список записей
     Ls,
@@ -246,7 +252,8 @@ fn main() {
             coin,
             to,
             save,
-        }) => cmd_key(&secret.join(" "), &coin, &to, save),
+            stdin,
+        }) => cmd_key(&secret.join(" "), &coin, &to, save, stdin),
         Some(Command::Store { action }) => cmd_store(action),
         Some(Command::Completions { shell }) => cmd_completions(&shell),
         Some(Command::Doctor) => cmd_doctor(),
@@ -368,14 +375,31 @@ fn cmd_gen(action: GenAction) -> Result<()> {
 
 // ─────────────────────────── key ───────────────────────────
 
-fn cmd_key(input: &str, coin: &str, to: &str, save: Option<String>) -> Result<()> {
+fn cmd_key(
+    input: &str,
+    coin: &str,
+    to: &str,
+    save: Option<String>,
+    from_stdin: bool,
+) -> Result<()> {
+    let owned;
+    let input = if from_stdin {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        owned = buf.trim().to_string();
+        owned.as_str()
+    } else {
+        input
+    };
     if input.trim().is_empty() {
         anyhow::bail!("укажите ключ: blackbox key <hex|base58|base64|[байты]|мнемоника>");
     }
-    eprintln!(
-        "{}",
-        "  ⚠ ключ передан аргументом — он остался в истории shell. Для приватных сценариев используй store add (спрошу скрыто) или очисти историю".dimmed()
-    );
+    if !from_stdin {
+        eprintln!(
+            "{}",
+            "  ⚠ ключ передан аргументом — он остался в истории shell. Для приватных сценариев используй store add (спрошу скрыто) или очисти историю".dimmed()
+        );
+    }
     let w = convert::inspect(input.trim(), coin)?;
     convert::print_wallet(&w, to);
     if let Some(name) = save {
@@ -397,6 +421,7 @@ fn cmd_store(action: StoreAction) -> Result<()> {
             generate,
             len,
             note,
+            secret_stdin,
         } => {
             let secret = if generate {
                 password::generate(&password::PwOpts {
@@ -406,6 +431,10 @@ fn cmd_store(action: StoreAction) -> Result<()> {
                     digits: true,
                     symbols: true,
                 })?
+            } else if secret_stdin {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                buf.trim_end_matches(['\n', '\r']).to_string()
             } else if let Some(s) = secret {
                 eprintln!(
                     "{}",

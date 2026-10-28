@@ -258,7 +258,11 @@ pub fn cmd_ssh(o: SshOpts) -> Result<()> {
                 expand_tilde(base)
             };
             write_private_file(&path, &kp.private_pem)?;
-            let pub_path = path.with_extension("pub");
+            let pub_path = {
+                let mut s = path.clone().into_os_string();
+                s.push(".pub");
+                PathBuf::from(s)
+            };
             std::fs::write(&pub_path, format!("{}\n", kp.public_line))?;
             written.push(path.clone());
             println!(

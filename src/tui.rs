@@ -1,9 +1,9 @@
 //! TUI black-box: «крутая консоль» на ratatui.
 //!
-//! Экран: шапка с брендом и статусом хранилища, меню разделов слева,
-//! карточка действия с параметрами и живой журнал справа, подсказки снизу.
+//! Два экрана: генерация/инструменты с карточкой параметров и панелью
+//! результата, и браузер хранилища — список записей с заметками и деталями.
 //! Действия выполняются через собственный CLI (дочерний процесс), поэтому
-//! весь проверенный код переиспользуется без дублирования.
+//! проверенная логика не дублируется.
 
 use anyhow::Result;
 use crossterm::{
@@ -18,8 +18,8 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::io::{self, IsTerminal};
-use std::process::{Command, Stdio as ProcStdio};
+use std::io::{self, IsTerminal, Write};
+use std::process::{Command, Output, Stdio as ProcStdio};
 
 type Term = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -43,14 +43,13 @@ enum Kind {
     Ssh,
     Seed,
     Convert,
-    StoreInit,
-    StoreLs,
-    StoreGet,
+    Vault,
     StoreAdd,
     StoreRm,
     StoreSearch,
     StoreExport,
     StorePasswd,
+    StoreInit,
     Doctor,
 }
 
@@ -89,21 +88,21 @@ fn rows() -> Vec<Row> {
         group!("ГЕНЕРАЦИЯ"),
         item!(
             Kind::Pw,
-            "Пароль / passphrase",
-            "Криптостойкий пароль для сайтов, почты и сервисов. Passphrase — слова из списка BIP39.",
-            "←→ длина (или число слов) · w passphrase · enter сгенерировать"
+            "Пароль",
+            "Криптостойкий пароль. Настроить длину и набор символов можно прямо здесь, passphrase — слова BIP39.",
+            "←→ длина · s спецсимволы · d цифры · u заглавные · p passphrase · enter"
         ),
         item!(
             Kind::Wallet,
             "Кошелёк SOL / BTC / ETH",
-            "Крипто-ключи по стандартам BIP32/BIP44 и SLIP-10. Можно вывести из новой BIP39-мнемоники.",
+            "Крипто-ключи по стандартам BIP32/BIP44 и SLIP-10, в том числе из новой BIP39-мнемоники.",
             "←→ число ключей · c монета · m мнемоника · s слов · enter"
         ),
         item!(
             Kind::Ssh,
             "SSH-ключ для сервера",
-            "ed25519 в формате OpenSSH: приватный файл 0600, .pub для authorized_keys, отпечаток SHA256.",
-            "enter — спросит имя, запишет в ~/.ssh/blackbox_<имя>"
+            "ed25519 в OpenSSH-формате: приватный файл 0600 и .pub для authorized_keys.",
+            "enter — имя · файлы в ~/.ssh/keys/<имя>.pk и .pk.pub"
         ),
         item!(
             Kind::Seed,
@@ -111,63 +110,56 @@ fn rows() -> Vec<Row> {
             "Сырые случайные байты в разных представлениях — для seed, ключей и заметок.",
             "←→ длина в байтах · enter сгенерировать"
         ),
-        group!("КОНВЕРТЕР"),
-        item!(
-            Kind::Convert,
-            "Приватник → все форматы",
-            "Принимает hex, base58, base64, JSON-массив, WIF или мнемонику; показывает ключ во всех форматах.",
-            "enter — ввести ключ (скрыто)"
-        ),
         group!("ХРАНИЛИЩЕ"),
+        item!(
+            Kind::Vault,
+            "Записи хранилища",
+            "Браузер сохранённых паролей и ключей: заметки, секрет по запросу, копирование, удаление.",
+            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, d — удалить"
+        ),
+        item!(
+            Kind::StoreAdd,
+            "Добавить запись",
+            "Имя, секрет (скрытый ввод, пусто = сгенерировать) и комментарий, чтобы потом вспомнить, что это.",
+            "enter — имя → секрет → комментарий"
+        ),
+        item!(
+            Kind::StoreRm,
+            "Удалить запись",
+            "Удаляет запись по имени с подтверждением.",
+            "enter — имя записи"
+        ),
+        item!(
+            Kind::StoreSearch,
+            "Поиск",
+            "Поиск по имени, типу и комментарию.",
+            "enter — запрос"
+        ),
+        item!(
+            Kind::StoreExport,
+            "Экспорт JSON",
+            "Выгружает хранилище в JSON; секреты скрыты.",
+            "enter — экспорт"
+        ),
+        item!(
+            Kind::StorePasswd,
+            "Сменить мастер-пароль",
+            "Меняет мастер-пароль. Ввод идёт в обычном терминале — TUI временно свернётся.",
+            "enter — свернуть TUI и сменить пароль"
+        ),
         item!(
             Kind::StoreInit,
             "Создать хранилище",
             "Инициализирует ~/.blackbox новым мастер-паролем (Argon2id + XChaCha20-Poly1305).",
             "enter — придумать мастер-пароль"
         ),
+        group!("ИНСТРУМЕНТЫ"),
         item!(
-            Kind::StoreLs,
-            "Список записей",
-            "Все записи хранилища с типами и датами. Секреты не показываются.",
-            "enter — показать список"
+            Kind::Convert,
+            "Приватник → все форматы",
+            "Принимает hex, base58, base64, JSON-массив, WIF или мнемонику; показывает все форматы.",
+            "enter — ввести ключ (скрыто)"
         ),
-        item!(
-            Kind::StoreGet,
-            "Показать запись",
-            "Показывает запись. Секрет маскируется, пока не включён режим reveal.",
-            "←→ переключить reveal (r) · enter — имя записи"
-        ),
-        item!(
-            Kind::StoreAdd,
-            "Добавить запись",
-            "Имя, затем секрет скрытым вводом. Пустой секрет — сгенерировать пароль 20 символов.",
-            "enter — имя, затем секрет"
-        ),
-        item!(
-            Kind::StoreRm,
-            "Удалить запись",
-            "Удаляет запись по имени. Перед удалением спросит подтверждение.",
-            "enter — имя записи"
-        ),
-        item!(
-            Kind::StoreSearch,
-            "Поиск",
-            "Поиск по имени, типу и заметке.",
-            "enter — запрос"
-        ),
-        item!(
-            Kind::StoreExport,
-            "Экспорт JSON",
-            "Выгружает хранилище в JSON. С включённым reveal — вместе с секретами.",
-            "←→ reveal (r) · enter экспорт"
-        ),
-        item!(
-            Kind::StorePasswd,
-            "Сменить мастер-пароль",
-            "Меняет мастер-пароль хранилища. Ввод происходит в обычном терминале — TUI временно свернётся.",
-            "enter — свернуть TUI и сменить пароль"
-        ),
-        group!("СИСТЕМА"),
         item!(
             Kind::Doctor,
             "Диагностика",
@@ -180,55 +172,101 @@ fn rows() -> Vec<Row> {
 #[derive(Clone)]
 struct Settings {
     pw_len: usize,
+    pw_symbols: bool,
+    pw_digits: bool,
+    pw_upper: bool,
     pw_words: usize, // 0 = обычный пароль
     coin: usize,     // 0 sol, 1 btc, 2 eth
     wallet_count: usize,
     wallet_mnemonic: bool,
     strength: usize, // 12 | 15 | 18 | 21 | 24
     seed_len: usize,
-    reveal: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             pw_len: 20,
+            pw_symbols: true,
+            pw_digits: true,
+            pw_upper: true,
             pw_words: 0,
             coin: 0,
             wallet_count: 1,
             wallet_mnemonic: false,
             strength: 12,
             seed_len: 32,
-            reveal: false,
         }
     }
 }
 
 #[derive(Clone, Copy)]
-enum LogKind {
-    Info,
+enum Tone {
+    Secret,
+    Head,
     Ok,
     Warn,
     Err,
+    Info,
+}
+
+struct VEntry {
+    name: String,
+    kind: String,
+    created: String,
+    note: String,
+    secret: String,
+    fields: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct VaultState {
+    entries: Vec<VEntry>,
+    selected: usize,
+    reveal: bool,
+    loaded: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    SshName,
+    AddName,
+    AddSecret,
+    AddNote,
+    SaveName,
+    SaveNote,
+    Search,
+    RmName,
+    InitPass,
+    ConvertKey,
 }
 
 struct InputState {
-    kind: Kind,
+    flow: Flow,
     label: &'static str,
     value: String,
     secret: bool,
-    stage: u8,
     name: String,
+    note: String,
+    secret_value: String,
+}
+
+enum Pending {
+    Store {
+        args: Vec<String>,
+        stdin: Option<String>,
+        reload: bool,
+    },
+    LoadVault,
 }
 
 struct MasterState {
     value: String,
-    pending: Option<(Kind, Vec<String>)>,
+    pending: Pending,
 }
 
 struct ConfirmState {
     title: String,
-    kind: Kind,
     name: String,
 }
 
@@ -239,14 +277,24 @@ enum Popup {
     Confirm(ConfirmState),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Home,
+    Vault,
+}
+
 pub struct App {
     rows: Vec<Row>,
     selected: usize,
+    screen: Screen,
     popup: Popup,
-    log: Vec<(LogKind, String)>,
-    log_scroll: usize,
+    result: Vec<(Tone, String)>,
+    result_scroll: usize,
+    password: Option<String>,
     settings: Settings,
+    vault: VaultState,
     master: Option<String>,
+    status: String,
     running: bool,
 }
 
@@ -257,14 +305,15 @@ impl App {
         Self {
             rows,
             selected,
+            screen: Screen::Home,
             popup: Popup::None,
-            log: vec![(
-                LogKind::Info,
-                "готов к работе — выбери действие стрелками и нажми enter".into(),
-            )],
-            log_scroll: 0,
+            result: Vec::new(),
+            result_scroll: 0,
+            password: None,
             settings: Settings::default(),
+            vault: VaultState::default(),
             master: None,
+            status: "готов к работе".into(),
             running: true,
         }
     }
@@ -276,9 +325,7 @@ impl App {
         let backend = CrosstermBackend::new(stdout);
         let mut term = Terminal::new(backend)?;
         term.clear()?;
-
         let res = self.event_loop(&mut term);
-
         terminal::disable_raw_mode()?;
         execute!(term.backend_mut(), terminal::LeaveAlternateScreen)?;
         term.show_cursor()?;
@@ -297,105 +344,202 @@ impl App {
         Ok(())
     }
 
-    // ─────────────────────── ввод ───────────────────────
+    // ─────────────────────── клавиши ───────────────────────
 
     fn on_key(&mut self, term: &mut Term, key: KeyEvent) -> Result<()> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.running = false;
             return Ok(());
         }
-        let popup = std::mem::replace(&mut self.popup, Popup::None);
-        match popup {
-            Popup::None => self.on_key_main(term, key)?,
-            Popup::Input(mut st) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => self.submit_input(st)?,
-                KeyCode::Backspace => {
-                    st.value.pop();
-                    self.popup = Popup::Input(st);
-                }
-                KeyCode::Char(c) => {
-                    st.value.push(c);
-                    self.popup = Popup::Input(st);
-                }
-                _ => self.popup = Popup::Input(st),
-            },
-            Popup::Master(mut st) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    if st.value.len() < 8 {
-                        self.push(LogKind::Warn, "мастер-пароль короче 8 символов");
-                        st.value.clear();
-                        self.popup = Popup::Master(st);
-                    } else {
-                        self.master = Some(std::mem::take(&mut st.value));
-                        if let Some((kind, args)) = st.pending {
-                            self.execute_args(kind, args);
+        if !matches!(self.popup, Popup::None) {
+            let popup = std::mem::replace(&mut self.popup, Popup::None);
+            match popup {
+                Popup::Input(mut st) => match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => self.submit_input(st)?,
+                    KeyCode::Backspace => {
+                        st.value.pop();
+                        self.popup = Popup::Input(st);
+                    }
+                    KeyCode::Char(c) => {
+                        st.value.push(c);
+                        self.popup = Popup::Input(st);
+                    }
+                    _ => self.popup = Popup::Input(st),
+                },
+                Popup::Master(mut st) => match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        if st.value.len() < 8 {
+                            self.status = "⚠ мастер-пароль короче 8 символов".into();
+                            st.value.clear();
+                            self.popup = Popup::Master(st);
                         } else {
-                            self.push(LogKind::Ok, "хранилище разблокировано в этой сессии");
+                            self.master = Some(std::mem::take(&mut st.value));
+                            match st.pending {
+                                Pending::LoadVault => self.refresh_vault(true),
+                                Pending::Store {
+                                    args,
+                                    stdin,
+                                    reload,
+                                } => {
+                                    self.run_store_now(args, stdin, reload);
+                                }
+                            }
                         }
                     }
-                }
-                KeyCode::Backspace => {
-                    st.value.pop();
-                    self.popup = Popup::Master(st);
-                }
-                KeyCode::Char(c) => {
-                    st.value.push(c);
-                    self.popup = Popup::Master(st);
-                }
-                _ => self.popup = Popup::Master(st),
-            },
-            Popup::Confirm(st) => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('д') => {
-                    self.execute_args(
-                        st.kind,
-                        vec!["store".into(), "rm".into(), st.name, "--yes".into()],
-                    );
-                }
-                _ => {}
-            },
+                    KeyCode::Backspace => {
+                        st.value.pop();
+                        self.popup = Popup::Master(st);
+                    }
+                    KeyCode::Char(c) => {
+                        st.value.push(c);
+                        self.popup = Popup::Master(st);
+                    }
+                    _ => self.popup = Popup::Master(st),
+                },
+                Popup::Confirm(st) => match key.code {
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('д') => {
+                        self.delete_entry(st.name);
+                    }
+                    _ => {}
+                },
+                Popup::None => {}
+            }
+            return Ok(());
+        }
+        match self.screen {
+            Screen::Home => self.on_key_home(term, key)?,
+            Screen::Vault => self.on_key_vault(key)?,
         }
         Ok(())
     }
 
-    fn on_key_main(&mut self, term: &mut Term, key: KeyEvent) -> Result<()> {
+    fn on_key_home(&mut self, term: &mut Term, key: KeyEvent) -> Result<()> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('s') {
+            self.start_save();
+            return Ok(());
+        }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.running = false,
+            KeyCode::Char('q') => self.running = false,
+            KeyCode::Esc => {
+                if self.result.is_empty() {
+                    self.running = false;
+                } else {
+                    self.clear_result();
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
             KeyCode::Left | KeyCode::Char('h') => self.adjust(-1),
             KeyCode::Right | KeyCode::Char('l') => self.adjust(1),
             KeyCode::PageUp => {
-                self.log_scroll = (self.log_scroll + 5).min(self.log.len().saturating_sub(1));
+                self.result_scroll =
+                    (self.result_scroll + 5).min(self.result.len().saturating_sub(1))
             }
-            KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(5),
-            KeyCode::Char('w') => {
-                self.settings.pw_words = if self.settings.pw_words > 0 { 0 } else { 5 }
-            }
-            KeyCode::Char('c') => self.settings.coin = (self.settings.coin + 1) % 3,
-            KeyCode::Char('m') => self.settings.wallet_mnemonic = !self.settings.wallet_mnemonic,
-            KeyCode::Char('s') => {
-                let opts = [12usize, 15, 18, 21, 24];
-                let idx = opts
-                    .iter()
-                    .position(|&x| x == self.settings.strength)
-                    .unwrap_or(0);
-                self.settings.strength = opts[(idx + 1) % opts.len()];
-            }
-            KeyCode::Char('r') => self.settings.reveal = !self.settings.reveal,
+            KeyCode::PageDown => self.result_scroll = self.result_scroll.saturating_sub(5),
+            KeyCode::Char(c) => self.toggle(c),
             KeyCode::Enter => self.activate(term)?,
             _ => {}
         }
         Ok(())
     }
 
+    fn toggle(&mut self, c: char) {
+        match self.current_kind() {
+            Some(Kind::Pw) => match c {
+                's' => self.settings.pw_symbols = !self.settings.pw_symbols,
+                'd' => self.settings.pw_digits = !self.settings.pw_digits,
+                'u' => self.settings.pw_upper = !self.settings.pw_upper,
+                'p' => self.settings.pw_words = if self.settings.pw_words > 0 { 0 } else { 5 },
+                'c' => {
+                    if let Some(p) = self.password.clone() {
+                        match copy_text(&p) {
+                            Ok(()) => self.status = "✓ пароль скопирован".into(),
+                            Err(e) => self.status = format!("✗ буфер обмена: {e}"),
+                        }
+                    } else {
+                        self.status = "⚠ сначала сгенерируй пароль (enter)".into();
+                    }
+                }
+                _ => {}
+            },
+            Some(Kind::Wallet) => match c {
+                'c' => self.settings.coin = (self.settings.coin + 1) % 3,
+                'm' => self.settings.wallet_mnemonic = !self.settings.wallet_mnemonic,
+                's' => {
+                    let opts = [12usize, 15, 18, 21, 24];
+                    let idx = opts
+                        .iter()
+                        .position(|&x| x == self.settings.strength)
+                        .unwrap_or(0);
+                    self.settings.strength = opts[(idx + 1) % opts.len()];
+                }
+                _ => {}
+            },
+            Some(Kind::Vault) if c == 'a' => self.start_add(),
+            _ => {}
+        }
+    }
+
+    fn on_key_vault(&mut self, key: KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('q') => self.running = false,
+            KeyCode::Esc => {
+                self.screen = Screen::Home;
+                self.clear_result();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.vault.entries.is_empty() {
+                    self.vault.selected =
+                        (self.vault.selected + 1).min(self.vault.entries.len() - 1);
+                    self.vault.reveal = false;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.vault.selected = self.vault.selected.saturating_sub(1);
+                self.vault.reveal = false;
+            }
+            KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char(' ') => {
+                self.vault.reveal = !self.vault.reveal;
+            }
+            KeyCode::Char('c') => self.copy_selected(),
+            KeyCode::Char('d') => {
+                if let Some(e) = self.vault.entries.get(self.vault.selected) {
+                    let name = e.name.clone();
+                    self.popup = Popup::Confirm(ConfirmState {
+                        title: format!("удалить запись «{name}»? enter/y — да, esc — нет"),
+                        name,
+                    });
+                }
+            }
+            KeyCode::Char('a') => self.start_add(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn copy_selected(&mut self) {
+        let Some(e) = self.vault.entries.get(self.vault.selected) else {
+            return;
+        };
+        let (secret, name) = (e.secret.clone(), e.name.clone());
+        match copy_text(&secret) {
+            Ok(()) => self.status = format!("✓ скопировано: {name}"),
+            Err(e) => self.status = format!("✗ буфер обмена: {e}"),
+        }
+    }
+
     fn move_sel(&mut self, dir: i32) {
         let mut i = self.selected as i32 + dir;
         while i >= 0 && i < self.rows.len() as i32 {
-            if self.rows[i as usize].kind.is_some() {
+            if let Some(kind) = self.rows[i as usize].kind {
                 self.selected = i as usize;
+                self.clear_result();
+                if kind != Kind::Vault {
+                    self.screen = Screen::Home;
+                }
                 return;
             }
             i += dir;
@@ -428,11 +572,9 @@ impl App {
                 let l = self.settings.seed_len as i32 + dir * 8;
                 self.settings.seed_len = l.clamp(16, 64) as usize;
             }
-            Kind::StoreGet | Kind::StoreExport => {
-                self.settings.reveal = !self.settings.reveal;
-            }
             _ => {}
         }
+        self.clear_result();
     }
 
     // ─────────────────────── действия ───────────────────────
@@ -442,16 +584,7 @@ impl App {
             return Ok(());
         };
         match kind {
-            Kind::Pw => {
-                let mut args = vec!["pw".to_string(), "gen".to_string()];
-                if self.settings.pw_words > 0 {
-                    args.push("--words".into());
-                    args.push(self.settings.pw_words.to_string());
-                } else {
-                    args.push(self.settings.pw_len.to_string());
-                }
-                self.execute_args(Kind::Pw, args);
-            }
+            Kind::Pw => self.gen_password(),
             Kind::Wallet => {
                 let coin = ["sol", "btc", "eth"][self.settings.coin.min(2)];
                 let mut args = vec![
@@ -465,16 +598,18 @@ impl App {
                     args.push("--strength".into());
                     args.push(self.settings.strength.to_string());
                 }
-                self.execute_args(Kind::Wallet, args);
+                self.clear_result();
+                self.run_and_show(args, None);
             }
             Kind::Ssh => {
                 self.popup = Popup::Input(InputState {
-                    kind,
+                    flow: Flow::SshName,
                     label: "имя/назначение сервера (enter = vps)",
                     value: String::new(),
                     secret: false,
-                    stage: 0,
                     name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
                 });
             }
             Kind::Seed => {
@@ -484,73 +619,109 @@ impl App {
                     "--len".to_string(),
                     self.settings.seed_len.to_string(),
                 ];
-                self.execute_args(Kind::Seed, args);
+                self.clear_result();
+                self.run_and_show(args, None);
             }
             Kind::Convert => {
                 self.popup = Popup::Input(InputState {
-                    kind,
+                    flow: Flow::ConvertKey,
                     label: "приватник / мнемоника (скрытый ввод)",
                     value: String::new(),
                     secret: true,
-                    stage: 0,
                     name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
                 });
             }
-            Kind::StoreInit => {
+            Kind::Vault => self.open_vault(),
+            Kind::StoreAdd => self.start_add(),
+            Kind::StoreRm => {
                 self.popup = Popup::Input(InputState {
-                    kind,
-                    label: "новый мастер-пароль (мин. 8 символов)",
-                    value: String::new(),
-                    secret: true,
-                    stage: 0,
-                    name: String::new(),
-                });
-            }
-            Kind::StoreLs | Kind::StoreExport | Kind::Doctor => {
-                let mut args: Vec<String> = match kind {
-                    Kind::StoreLs => vec!["store".into(), "ls".into()],
-                    Kind::StoreExport => vec!["store".into(), "export".into()],
-                    _ => vec!["doctor".into()],
-                };
-                if kind == Kind::StoreExport && self.settings.reveal {
-                    args.push("--with-secrets".into());
-                }
-                self.execute_args(kind, args);
-            }
-            Kind::StoreGet | Kind::StoreAdd | Kind::StoreRm | Kind::StoreSearch => {
-                let label = match kind {
-                    Kind::StoreGet => "имя записи",
-                    Kind::StoreAdd => "имя новой записи",
-                    Kind::StoreRm => "какую запись удалить",
-                    _ => "поисковый запрос",
-                };
-                self.popup = Popup::Input(InputState {
-                    kind,
-                    label,
+                    flow: Flow::RmName,
+                    label: "какую запись удалить",
                     value: String::new(),
                     secret: false,
-                    stage: 0,
                     name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
                 });
+            }
+            Kind::StoreSearch => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::Search,
+                    label: "поисковый запрос",
+                    value: String::new(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
+            }
+            Kind::StoreExport => {
+                self.clear_result();
+                self.run_store(vec!["store".into(), "export".into()], None, false);
             }
             Kind::StorePasswd => {
                 self.run_interactive(term, vec!["store".into(), "passwd".into()]);
+            }
+            Kind::StoreInit => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::InitPass,
+                    label: "новый мастер-пароль (мин. 8 символов)",
+                    value: String::new(),
+                    secret: true,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
+            }
+            Kind::Doctor => {
+                self.clear_result();
+                self.run_and_show(vec!["doctor".into()], None);
             }
         }
         Ok(())
     }
 
+    fn start_add(&mut self) {
+        self.popup = Popup::Input(InputState {
+            flow: Flow::AddName,
+            label: "имя новой записи (например, gmail)",
+            value: String::new(),
+            secret: false,
+            name: String::new(),
+            note: String::new(),
+            secret_value: String::new(),
+        });
+    }
+
+    fn start_save(&mut self) {
+        if self.password.is_none() {
+            self.status = "⚠ сначала сгенерируй пароль (enter)".into();
+            return;
+        }
+        self.popup = Popup::Input(InputState {
+            flow: Flow::SaveName,
+            label: "название записи (например, gmail)",
+            value: String::new(),
+            secret: false,
+            name: String::new(),
+            note: String::new(),
+            secret_value: self.password.clone().unwrap_or_default(),
+        });
+    }
+
     fn submit_input(&mut self, st: InputState) -> Result<()> {
-        match st.kind {
-            Kind::Ssh => {
+        match st.flow {
+            Flow::SshName => {
                 let name = if st.value.trim().is_empty() {
                     "vps".to_string()
                 } else {
                     st.value.trim().to_string()
                 };
-                let out = format!("~/.ssh/blackbox_{name}");
-                self.execute_args(
-                    Kind::Ssh,
+                let out = format!("~/.ssh/keys/{name}.pk");
+                self.clear_result();
+                self.run_and_show(
                     vec![
                         "gen".into(),
                         "ssh".into(),
@@ -559,147 +730,305 @@ impl App {
                         "--out".into(),
                         out,
                     ],
+                    None,
                 );
             }
-            Kind::Convert => {
+            Flow::ConvertKey => {
                 let key = st.value.trim().to_string();
                 if key.is_empty() {
-                    self.push(LogKind::Warn, "ключ пустой — отменено");
+                    self.status = "⚠ ключ пустой — отменено".into();
                 } else {
-                    self.execute_args(Kind::Convert, vec!["key".into(), key]);
+                    self.clear_result();
+                    self.run_and_show(vec!["key".into(), "--stdin".into()], Some(key));
                 }
             }
-            Kind::StoreInit => {
+            Flow::Search => {
+                let q = st.value.trim().to_string();
+                if q.is_empty() {
+                    self.status = "⚠ пустой запрос".into();
+                } else {
+                    self.clear_result();
+                    self.run_store(vec!["store".into(), "search".into(), q], None, false);
+                }
+            }
+            Flow::RmName => {
+                let name = st.value.trim().to_string();
+                if name.is_empty() {
+                    self.status = "⚠ имя записи пустое".into();
+                } else {
+                    self.popup = Popup::Confirm(ConfirmState {
+                        title: format!("удалить запись «{name}»? enter/y — да, esc — нет"),
+                        name,
+                    });
+                }
+            }
+            Flow::InitPass => {
                 if st.value.len() < 8 {
-                    self.push(LogKind::Warn, "мастер-пароль короче 8 символов");
+                    self.status = "⚠ мастер-пароль короче 8 символов".into();
                     self.popup = Popup::Input(InputState {
                         value: String::new(),
                         ..st
                     });
                 } else {
                     self.master = Some(st.value);
-                    self.execute_args(Kind::StoreInit, vec!["store".into(), "init".into()]);
+                    self.clear_result();
+                    self.run_and_show(vec!["store".into(), "init".into()], None);
                 }
             }
-            Kind::StoreAdd if st.stage == 0 => {
+            Flow::AddName => {
                 let name = st.value.trim().to_string();
                 if name.is_empty() {
-                    self.push(LogKind::Warn, "имя не может быть пустым");
+                    self.status = "⚠ имя не может быть пустым".into();
                     self.popup = Popup::Input(InputState {
                         value: String::new(),
                         ..st
                     });
                 } else {
                     self.popup = Popup::Input(InputState {
-                        kind: Kind::StoreAdd,
+                        flow: Flow::AddSecret,
                         label: "секрет (пусто = сгенерировать 20 символов)",
                         value: String::new(),
                         secret: true,
-                        stage: 1,
                         name,
+                        note: String::new(),
+                        secret_value: String::new(),
                     });
                 }
             }
-            Kind::StoreAdd => {
-                let name = st.name;
-                let args = if st.value.is_empty() {
-                    vec![
-                        "store".into(),
-                        "add".into(),
-                        name,
-                        "--generate".into(),
-                        "--len".into(),
-                        "20".into(),
-                    ]
+            Flow::AddSecret => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::AddNote,
+                    label: "комментарий к записи (можно пусто)",
+                    value: String::new(),
+                    secret: false,
+                    name: st.name,
+                    note: String::new(),
+                    secret_value: st.value,
+                });
+            }
+            Flow::AddNote => {
+                let mut args = vec![
+                    "store".to_string(),
+                    "add".to_string(),
+                    st.name.clone(),
+                    "--kind".to_string(),
+                    "password".to_string(),
+                    "--note".to_string(),
+                    st.value.trim().to_string(),
+                ];
+                let stdin = if st.secret_value.is_empty() {
+                    args.push("--generate".into());
+                    args.push("--len".into());
+                    args.push("20".into());
+                    None
                 } else {
-                    vec![
-                        "store".into(),
-                        "add".into(),
-                        name,
-                        "--secret".into(),
-                        st.value,
-                    ]
+                    args.push("--secret-stdin".into());
+                    Some(st.secret_value)
                 };
-                self.execute_args(Kind::StoreAdd, args);
+                self.clear_result();
+                self.vault.loaded = false;
+                self.run_store(args, stdin, true);
             }
-            Kind::StoreGet => {
+            Flow::SaveName => {
                 let name = st.value.trim().to_string();
                 if name.is_empty() {
-                    self.push(LogKind::Warn, "имя записи пустое");
+                    self.status = "⚠ название не может быть пустым".into();
+                    self.popup = Popup::Input(InputState {
+                        value: String::new(),
+                        ..st
+                    });
                 } else {
-                    let mut args = vec!["store".into(), "get".into(), name];
-                    if self.settings.reveal {
-                        args.push("--reveal".into());
-                    }
-                    self.execute_args(Kind::StoreGet, args);
-                }
-            }
-            Kind::StoreRm => {
-                let name = st.value.trim().to_string();
-                if name.is_empty() {
-                    self.push(LogKind::Warn, "имя записи пустое");
-                } else {
-                    self.popup = Popup::Confirm(ConfirmState {
-                        title: format!("удалить запись «{name}»? (enter/y — да, esc — нет)"),
-                        kind: Kind::StoreRm,
+                    self.popup = Popup::Input(InputState {
+                        flow: Flow::SaveNote,
+                        label: "комментарий (например, личная почта) — можно пусто",
+                        value: String::new(),
+                        secret: false,
                         name,
+                        note: String::new(),
+                        secret_value: st.secret_value,
                     });
                 }
             }
-            Kind::StoreSearch => {
-                let q = st.value.trim().to_string();
-                if q.is_empty() {
-                    self.push(LogKind::Warn, "пустой запрос");
-                } else {
-                    self.execute_args(Kind::StoreSearch, vec!["store".into(), "search".into(), q]);
-                }
+            Flow::SaveNote => {
+                let args = vec![
+                    "store".to_string(),
+                    "add".to_string(),
+                    st.name.clone(),
+                    "--kind".to_string(),
+                    "password".to_string(),
+                    "--note".to_string(),
+                    st.value.trim().to_string(),
+                    "--secret-stdin".to_string(),
+                ];
+                self.clear_result();
+                self.vault.loaded = false;
+                self.run_store(args, Some(st.secret_value), true);
             }
-            _ => {}
         }
         Ok(())
     }
 
-    fn needs_master(kind: Kind) -> bool {
-        matches!(
-            kind,
-            Kind::StoreLs
-                | Kind::StoreGet
-                | Kind::StoreAdd
-                | Kind::StoreRm
-                | Kind::StoreSearch
-                | Kind::StoreExport
-        )
-    }
-
-    fn execute_args(&mut self, kind: Kind, args: Vec<String>) {
-        if Self::needs_master(kind) && self.master.is_none() {
+    fn open_vault(&mut self) {
+        if self.master.is_none() {
             self.popup = Popup::Master(MasterState {
                 value: String::new(),
-                pending: Some((kind, args)),
+                pending: Pending::LoadVault,
             });
             return;
         }
-        self.run_capture(args);
+        self.refresh_vault(true);
     }
 
-    fn run_capture(&mut self, args: Vec<String>) {
-        let exe = match std::env::current_exe() {
-            Ok(e) => e,
-            Err(e) => {
-                self.push(LogKind::Err, format!("не удалось найти бинарь: {e}"));
-                return;
+    fn refresh_vault(&mut self, enter: bool) {
+        match self.exec(
+            vec!["store".into(), "export".into(), "--with-secrets".into()],
+            None,
+        ) {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => {
+                        self.vault.entries = parse_entries(&v);
+                        self.vault.selected = 0;
+                        self.vault.reveal = false;
+                        self.vault.loaded = true;
+                        if enter {
+                            self.screen = Screen::Vault;
+                        }
+                        self.status = format!("✓ записей: {}", self.vault.entries.len());
+                    }
+                    Err(e) => {
+                        self.master = None;
+                        self.fail(format!("не удалось разобрать экспорт: {e}"));
+                    }
+                }
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                self.master = None;
+                self.fail(if err.is_empty() {
+                    "хранилище недоступно".to_string()
+                } else {
+                    err
+                });
+            }
+            Err(e) => self.fail(format!("запуск не удался: {e}")),
+        }
+    }
+
+    fn delete_entry(&mut self, name: String) {
+        self.run_store(
+            vec!["store".into(), "rm".into(), name, "--yes".into()],
+            None,
+            true,
+        );
+    }
+
+    fn run_store(&mut self, args: Vec<String>, stdin: Option<String>, reload: bool) {
+        if self.master.is_none() {
+            self.popup = Popup::Master(MasterState {
+                value: String::new(),
+                pending: Pending::Store {
+                    args,
+                    stdin,
+                    reload,
+                },
+            });
+            return;
+        }
+        self.run_store_now(args, stdin, reload);
+    }
+
+    fn run_store_now(&mut self, args: Vec<String>, stdin: Option<String>, reload: bool) {
+        let in_vault = self.screen == Screen::Vault;
+        if self.run_and_show(args, stdin) {
+            self.vault.loaded = false;
+            if reload && in_vault {
+                self.refresh_vault(false);
+            }
+        }
+    }
+
+    fn gen_password(&mut self) {
+        self.clear_result();
+        let words = self.settings.pw_words;
+        let (pass, meta) = if words > 0 {
+            match crate::password::generate_passphrase(words, "-") {
+                Ok(p) => {
+                    let e = crate::password::passphrase_entropy_bits(words);
+                    (p, format!("{words} слов · энтропия ≈ {e:.0} бит"))
+                }
+                Err(err) => {
+                    self.fail(format!("{err}"));
+                    return;
+                }
+            }
+        } else {
+            let opts = crate::password::PwOpts {
+                len: self.settings.pw_len,
+                lower: true,
+                upper: self.settings.pw_upper,
+                digits: self.settings.pw_digits,
+                symbols: self.settings.pw_symbols,
+            };
+            match crate::password::generate(&opts) {
+                Ok(p) => {
+                    let e = crate::password::entropy_bits(&opts);
+                    (
+                        p,
+                        format!("{} символов · энтропия ≈ {e:.0} бит", self.settings.pw_len),
+                    )
+                }
+                Err(err) => {
+                    self.fail(format!("{err}"));
+                    return;
+                }
             }
         };
-        self.push(LogKind::Info, format!("$ blackbox {}", args.join(" ")));
+        self.password = Some(pass.clone());
+        self.push(
+            Tone::Head,
+            if words > 0 {
+                "PASSPHRASE"
+            } else {
+                "ПАРОЛЬ"
+            },
+        );
+        self.push(Tone::Secret, pass);
+        self.push(Tone::Info, meta);
+        self.push(
+            Tone::Info,
+            "ctrl+s — сохранить в хранилище · c — копировать",
+        );
+        self.status = "✓ сгенерировано".into();
+    }
+
+    fn exec(&self, args: Vec<String>, stdin_data: Option<String>) -> Result<Output> {
+        let exe = std::env::current_exe()?;
         let mut cmd = Command::new(exe);
         cmd.args(&args)
-            .stdin(ProcStdio::null())
             .stdout(ProcStdio::piped())
             .stderr(ProcStdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(ProcStdio::piped());
+        } else {
+            cmd.stdin(ProcStdio::null());
+        }
         if let Some(m) = &self.master {
             cmd.env("BLACKBOX_MASTER", m);
         }
-        match cmd.output() {
+        let mut child = cmd.spawn()?;
+        if let Some(data) = stdin_data {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(data.as_bytes());
+                let _ = si.write_all(b"\n");
+            }
+        }
+        Ok(child.wait_with_output()?)
+    }
+
+    fn run_and_show(&mut self, args: Vec<String>, stdin_data: Option<String>) -> bool {
+        match self.exec(args, stdin_data) {
             Ok(out) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr = String::from_utf8_lossy(&out.stderr).to_string();
@@ -707,29 +1036,30 @@ impl App {
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let kind = if line.contains('✓') {
-                        LogKind::Ok
+                    let tone = if line.contains('✓') {
+                        Tone::Ok
                     } else if line.contains('⚠') || line.to_lowercase().contains("warning") {
-                        LogKind::Warn
+                        Tone::Warn
                     } else if line.contains('✗') || line.starts_with("error") {
-                        LogKind::Err
+                        Tone::Err
                     } else {
-                        LogKind::Info
+                        Tone::Info
                     };
-                    self.push(kind, line.trim_end().to_string());
+                    self.push(tone, line.trim_end().to_string());
                 }
-                if !out.status.success() {
-                    self.master = None; // возможно, неверный пароль — попросим снова
-                    self.push(
-                        LogKind::Err,
-                        format!(
-                            "команда завершилась с кодом {}",
-                            out.status.code().unwrap_or(-1)
-                        ),
-                    );
+                if out.status.success() {
+                    self.status = "✓ готово".into();
+                    true
+                } else {
+                    self.master = None;
+                    self.status = "✗ ошибка — смотри результат".into();
+                    false
                 }
             }
-            Err(e) => self.push(LogKind::Err, format!("запуск не удался: {e}")),
+            Err(e) => {
+                self.fail(format!("запуск не удался: {e}"));
+                false
+            }
         }
     }
 
@@ -752,23 +1082,35 @@ impl App {
         let _ = execute!(term.backend_mut(), terminal::EnterAlternateScreen);
         let _ = term.clear();
         let _ = terminal::enable_raw_mode();
+        self.clear_result();
         match status {
-            Ok(s) if s.success() => self.push(LogKind::Ok, "готово"),
-            Ok(s) => self.push(
-                LogKind::Err,
-                format!("команда завершилась с кодом {}", s.code().unwrap_or(-1)),
-            ),
-            Err(e) => self.push(LogKind::Err, format!("запуск не удался: {e}")),
+            Ok(s) if s.success() => {
+                self.status = "✓ мастер-пароль изменён".into();
+            }
+            Ok(s) => {
+                self.status = format!("✗ код {}", s.code().unwrap_or(-1));
+            }
+            Err(e) => self.status = format!("✗ запуск не удался: {e}"),
         }
         let _ = term.draw(|f| self.ui(f));
     }
 
-    fn push(&mut self, kind: LogKind, text: impl Into<String>) {
-        self.log.push((kind, text.into()));
-        if self.log.len() > 400 {
-            self.log.drain(0..100);
+    fn push(&mut self, tone: Tone, text: impl Into<String>) {
+        self.result.push((tone, text.into()));
+        if self.result.len() > 300 {
+            self.result.drain(0..60);
         }
-        self.log_scroll = 0;
+        self.result_scroll = 0;
+    }
+
+    fn clear_result(&mut self) {
+        self.result.clear();
+        self.result_scroll = 0;
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.push(Tone::Err, msg.clone());
+        self.status = format!("✗ {msg}");
     }
 
     // ─────────────────────── отрисовка ───────────────────────
@@ -785,21 +1127,10 @@ impl App {
             .split(area);
 
         self.draw_header(f, chunks[0]);
-
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(chunks[1]);
-
-        self.draw_menu(f, body[0]);
-
-        let right = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(9), Constraint::Min(5)])
-            .split(body[1]);
-
-        self.draw_info(f, right[0]);
-        self.draw_log(f, right[1]);
+        match self.screen {
+            Screen::Home => self.draw_home(f, chunks[1]),
+            Screen::Vault => self.draw_vault(f, chunks[1]),
+        }
         self.draw_footer(f, chunks[2]);
         self.draw_popup(f);
     }
@@ -814,7 +1145,7 @@ impl App {
 
         let parts = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(20), Constraint::Length(26)])
+            .constraints([Constraint::Min(20), Constraint::Length(35)])
             .split(inner);
 
         let logo = Line::from(vec![
@@ -831,22 +1162,46 @@ impl App {
         ]);
         f.render_widget(Paragraph::new(logo), parts[0]);
 
+        let mut right = Vec::new();
+        if self.screen == Screen::Vault {
+            right.push(Span::styled(
+                "ХРАНИЛИЩЕ  ",
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ));
+        }
         let (txt, color) = if self.master.is_some() {
             ("🔓 сессия открыта ", GREEN)
         } else {
-            ("🔒 хранилище закрыто ", YELLOW)
+            ("🔒 закрыто ", YELLOW)
         };
+        right.push(Span::styled(
+            txt,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ));
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                txt,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            )))
-            .alignment(Alignment::Right),
+            Paragraph::new(Line::from(right)).alignment(Alignment::Right),
             parts[1],
         );
     }
 
-    fn draw_menu(&mut self, f: &mut Frame, area: Rect) {
+    fn draw_home(&self, f: &mut Frame, area: Rect) {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area);
+
+        self.draw_menu(f, body[0]);
+
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(10), Constraint::Min(5)])
+            .split(body[1]);
+
+        self.draw_info(f, right[0]);
+        self.draw_result(f, right[1]);
+    }
+
+    fn draw_menu(&self, f: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
             .rows
             .iter()
@@ -901,11 +1256,9 @@ impl App {
                 title.to_string(),
                 Style::default().fg(PINK).add_modifier(Modifier::BOLD),
             )),
-            Line::from(""),
             Line::from(Span::styled(desc.to_string(), Style::default().fg(DIM))),
             Line::from(""),
         ];
-
         if let Some(kind) = row.and_then(|r| r.kind) {
             lines.push(self.params_line(kind));
             lines.push(Line::from(""));
@@ -936,33 +1289,54 @@ impl App {
                 Style::default().fg(accent).bg(Color::Rgb(40, 34, 44)),
             )
         };
+        let on_off = |on: bool| {
+            if on {
+                Span::styled(
+                    " вкл ",
+                    Style::default().fg(GREEN).bg(Color::Rgb(40, 34, 44)),
+                )
+            } else {
+                Span::styled(
+                    " выкл ",
+                    Style::default().fg(DIM).bg(Color::Rgb(40, 34, 44)),
+                )
+            }
+        };
         match kind {
             Kind::Pw => {
                 if self.settings.pw_words > 0 {
-                    Line::from(vec![
-                        chip("слова", self.settings.pw_words.to_string(), CYAN),
+                    return Line::from(vec![
+                        chip("слов", self.settings.pw_words.to_string(), CYAN),
+                        Span::raw(" "),
+                        chip("passphrase", "да".into(), GREEN),
                         Span::raw("  "),
-                        chip("passphrase", "вкл".into(), GREEN),
-                    ])
-                } else {
-                    Line::from(vec![
-                        chip("длина", self.settings.pw_len.to_string(), CYAN),
-                        Span::raw("  "),
-                        chip("passphrase", "выкл".into(), DIM),
-                    ])
+                        Span::styled("p — выключить", Style::default().fg(DIM)),
+                    ]);
                 }
+                Line::from(vec![
+                    chip("длина", self.settings.pw_len.to_string(), CYAN),
+                    Span::raw(" "),
+                    Span::styled("символы", Style::default().fg(DIM)),
+                    on_off(self.settings.pw_symbols),
+                    Span::raw(" "),
+                    Span::styled("цифры", Style::default().fg(DIM)),
+                    on_off(self.settings.pw_digits),
+                    Span::raw(" "),
+                    Span::styled("заглавные", Style::default().fg(DIM)),
+                    on_off(self.settings.pw_upper),
+                ])
             }
             Kind::Wallet => {
                 let coin = ["SOL", "BTC", "ETH"][self.settings.coin.min(2)];
                 Line::from(vec![
                     chip("монета", coin.into(), PINK),
-                    Span::raw("  "),
+                    Span::raw(" "),
                     chip("ключей", self.settings.wallet_count.to_string(), CYAN),
-                    Span::raw("  "),
+                    Span::raw(" "),
                     chip(
                         "мнемоника",
                         if self.settings.wallet_mnemonic {
-                            format!("да · {} слов", self.settings.strength)
+                            format!("{} слов", self.settings.strength)
                         } else {
                             "нет".into()
                         },
@@ -975,47 +1349,57 @@ impl App {
                 ])
             }
             Kind::Seed => Line::from(vec![chip("байт", self.settings.seed_len.to_string(), CYAN)]),
-            Kind::StoreGet | Kind::StoreExport => Line::from(vec![chip(
-                "reveal",
-                if self.settings.reveal {
-                    "вкл".into()
-                } else {
-                    "выкл".into()
-                },
-                if self.settings.reveal { RED } else { GREEN },
-            )]),
             Kind::Ssh => Line::from(vec![chip("формат", "ed25519 · OpenSSH".into(), CYAN)]),
             _ => Line::from(""),
         }
     }
 
-    fn draw_log(&self, f: &mut Frame, area: Rect) {
+    fn draw_result(&self, f: &mut Frame, area: Rect) {
         let inner_h = area.height.saturating_sub(2) as usize;
-        let total = self.log.len();
-        let end = total.saturating_sub(self.log_scroll);
+        let total = self.result.len();
+        let end = total.saturating_sub(self.result_scroll);
         let start = end.saturating_sub(inner_h.max(1));
-        let slice = &self.log[start..end.min(total)];
+        let slice = &self.result[start..end.min(total)];
 
-        let lines: Vec<Line> = slice
-            .iter()
-            .map(|(kind, text)| {
-                let (mark, color) = match kind {
-                    LogKind::Info => ("·", Color::Reset),
-                    LogKind::Ok => ("✓", GREEN),
-                    LogKind::Warn => ("⚠", YELLOW),
-                    LogKind::Err => ("✗", RED),
-                };
-                Line::from(vec![
-                    Span::styled(format!(" {mark} "), Style::default().fg(color)),
-                    Span::styled(text.clone(), Style::default().fg(color)),
-                ])
-            })
-            .collect();
-
-        let title = if self.log_scroll > 0 {
-            format!(" ЖУРНАЛ  ↑ прокручено на {} ", self.log_scroll)
+        let lines: Vec<Line> = if slice.is_empty() {
+            vec![Line::from(Span::styled(
+                "  здесь появится результат — выбери действие и нажми enter",
+                Style::default().fg(DIM),
+            ))]
         } else {
-            " ЖУРНАЛ ".to_string()
+            slice
+                .iter()
+                .map(|(tone, text)| match tone {
+                    Tone::Secret => Line::from(Span::styled(
+                        format!("  {text}"),
+                        Style::default()
+                            .fg(GREEN)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    )),
+                    Tone::Head => Line::from(Span::styled(
+                        format!("  {text}"),
+                        Style::default().fg(PINK).add_modifier(Modifier::BOLD),
+                    )),
+                    other => {
+                        let (mark, color) = match other {
+                            Tone::Ok => ("✓", GREEN),
+                            Tone::Warn => ("⚠", YELLOW),
+                            Tone::Err => ("✗", RED),
+                            _ => ("·", Color::Reset),
+                        };
+                        Line::from(vec![
+                            Span::styled(format!(" {mark} "), Style::default().fg(color)),
+                            Span::styled(text.clone(), Style::default().fg(color)),
+                        ])
+                    }
+                })
+                .collect()
+        };
+
+        let title = if self.result_scroll > 0 {
+            format!(" РЕЗУЛЬТАТ  ↑ {} ", self.result_scroll)
+        } else {
+            " РЕЗУЛЬТАТ ".to_string()
         };
         let block = Block::default()
             .title(Line::from(Span::styled(title, Style::default().fg(CYAN))))
@@ -1025,6 +1409,131 @@ impl App {
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
 
+    fn draw_vault(&self, f: &mut Frame, area: Rect) {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area);
+
+        let items: Vec<ListItem> = if self.vault.entries.is_empty() {
+            vec![ListItem::new(Line::from(Span::styled(
+                "  пусто — нажми a, чтобы добавить",
+                Style::default().fg(DIM),
+            )))]
+        } else {
+            self.vault
+                .entries
+                .iter()
+                .map(|e| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!(" {:<22}", trunc(&e.name, 22)),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<10}", trunc(&e.kind, 10)),
+                            Style::default().fg(CYAN),
+                        ),
+                        Span::styled(trunc(&e.note, 28), Style::default().fg(DIM)),
+                    ]))
+                })
+                .collect()
+        };
+        let mut state = ListState::default();
+        if !self.vault.entries.is_empty() {
+            state.select(Some(self.vault.selected));
+        }
+        let title = format!(" ЗАПИСИ · {} ", self.vault.entries.len());
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(Line::from(Span::styled(title, Style::default().fg(CYAN))))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(DIM)),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(SEL_BG)
+                    .fg(SEL_FG)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▸ ");
+        f.render_stateful_widget(list, body[0], &mut state);
+
+        let mut lines: Vec<Line> = Vec::new();
+        if let Some(e) = self.vault.entries.get(self.vault.selected) {
+            lines.push(Line::from(Span::styled(
+                e.name.clone(),
+                Style::default().fg(PINK).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("тип: ", Style::default().fg(DIM)),
+                Span::styled(e.kind.clone(), Style::default().fg(CYAN)),
+                Span::styled("    создано: ", Style::default().fg(DIM)),
+                Span::styled(e.created.clone(), Style::default()),
+            ]));
+            if !e.note.is_empty() {
+                lines.push(Line::from(vec![
+                    Span::styled("комментарий: ", Style::default().fg(DIM)),
+                    Span::styled(e.note.clone(), Style::default().fg(YELLOW)),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if self.vault.reveal {
+                lines.push(Line::from(Span::styled(
+                    format!("секрет: {}", e.secret),
+                    Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                let masked: String = "•".repeat(e.secret.chars().count().min(28));
+                lines.push(Line::from(vec![
+                    Span::styled("секрет: ", Style::default().fg(DIM)),
+                    Span::styled(masked, Style::default().fg(GREEN)),
+                    Span::styled("   r — показать", Style::default().fg(DIM)),
+                ]));
+            }
+            let extra: Vec<&(String, String)> =
+                e.fields.iter().filter(|(l, _)| l != "note").collect();
+            if !extra.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled("поля:", Style::default().fg(DIM))));
+                for (l, v) in extra {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {l}: "), Style::default().fg(DIM)),
+                        Span::styled(v.clone(), Style::default()),
+                    ]));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "enter/r — секрет · c — копировать · d — удалить · a — добавить",
+                Style::default().fg(DIM),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  выбери запись слева",
+                Style::default().fg(DIM),
+            )));
+        }
+
+        let block = Block::default()
+            .title(Line::from(Span::styled(
+                " ЗАПИСЬ ",
+                Style::default().fg(CYAN),
+            )))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(DIM));
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            body[1],
+        );
+    }
+
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1032,19 +1541,45 @@ impl App {
             .border_style(Style::default().fg(DIM));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        let parts = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(30), Constraint::Length(40)])
+            .split(inner);
 
-        let hint = match self.popup {
-            Popup::None => "↑↓ выбор   ←→ параметр   enter запуск   pgup/pgdn журнал   q выход",
-            Popup::Input(_) => "enter — подтвердить   esc — отмена",
-            Popup::Master(_) => "enter — разблокировать   esc — отмена",
-            Popup::Confirm(_) => "enter/y — да   esc — нет",
+        let hint = match (&self.popup, self.screen) {
+            (Popup::Input(_), _) => "enter — подтвердить   esc — отмена",
+            (Popup::Master(_), _) => "enter — разблокировать   esc — отмена",
+            (Popup::Confirm(_), _) => "enter/y — да   esc — нет",
+            (Popup::None, Screen::Vault) => {
+                "↑↓ выбор   enter — секрет   c — копировать   d — удалить   a — добавить   esc — назад"
+            }
+            (Popup::None, Screen::Home) => {
+                "↑↓ выбор   ←→ параметр   enter — выполнить   ctrl+s — сохранить   q — выход"
+            }
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 format!(" {hint}"),
                 Style::default().fg(DIM),
             ))),
-            inner,
+            parts[0],
+        );
+        let color = if self.status.starts_with('✓') {
+            GREEN
+        } else if self.status.starts_with('⚠') {
+            YELLOW
+        } else if self.status.starts_with('✗') {
+            RED
+        } else {
+            DIM
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("{} ", self.status),
+                Style::default().fg(color),
+            )))
+            .alignment(Alignment::Right),
+            parts[1],
         );
     }
 
@@ -1069,7 +1604,7 @@ impl App {
             Popup::Confirm(st) => (" ПОДТВЕРЖДЕНИЕ ".to_string(), st.title.clone()),
         };
 
-        let area = centered(f.area(), 62, 7);
+        let area = centered(f.area(), 66, 7);
         f.render_widget(Clear, area);
         let block = Block::default()
             .title(Line::from(Span::styled(
@@ -1084,6 +1619,89 @@ impl App {
             area,
         );
     }
+}
+
+// ─────────────────────── помощники ───────────────────────
+
+fn trunc(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn parse_entries(v: &serde_json::Value) -> Vec<VEntry> {
+    let Some(arr) = v.get("entries").and_then(|e| e.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|e| {
+            let s = |k: &str| {
+                e.get(k)
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let fields: Vec<(String, String)> = e
+                .get("fields")
+                .and_then(|f| f.as_array())
+                .map(|fs| {
+                    fs.iter()
+                        .filter_map(|f| {
+                            let a = f.as_array()?;
+                            Some((
+                                a.first()?.as_str()?.to_string(),
+                                a.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let note = fields
+                .iter()
+                .find(|(l, _)| l == "note")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            VEntry {
+                name: s("name"),
+                kind: s("kind"),
+                created: s("created"),
+                note,
+                secret: s("secret"),
+                fields,
+            }
+        })
+        .collect()
+}
+
+fn copy_text(s: &str) -> Result<()> {
+    let candidates: [(&str, &[&str]); 4] = [
+        ("pbcopy", &[]),
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("clip", &[]),
+    ];
+    for (bin, args) in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(ProcStdio::piped())
+            .stdout(ProcStdio::null())
+            .stderr(ProcStdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut si) = child.stdin.take() {
+                let _ = si.write_all(s.as_bytes());
+            }
+            if let Ok(st) = child.wait() {
+                if st.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    anyhow::bail!("не найден буфер обмена (pbcopy/wl-copy/xclip/clip)")
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -1101,4 +1719,36 @@ pub fn run() -> Result<()> {
     }
     let mut app = App::new();
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_export_json() {
+        let v = serde_json::json!({
+            "entries": [
+                {
+                    "name": "gmail",
+                    "kind": "password",
+                    "created": "2026-10-22 00:19",
+                    "secret": "pw",
+                    "fields": [["note", "личная почта"], ["addr", "x@y.z"]]
+                }
+            ]
+        });
+        let e = parse_entries(&v);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].name, "gmail");
+        assert_eq!(e[0].note, "личная почта");
+        assert_eq!(e[0].fields.len(), 2);
+        assert!(parse_entries(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn trunc_keeps_short_and_ellipsis_long() {
+        assert_eq!(trunc("ab", 4), "ab");
+        assert_eq!(trunc("abcdef", 4), "abc…");
+    }
 }
