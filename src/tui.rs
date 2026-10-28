@@ -1484,9 +1484,7 @@ impl App {
                 .map(|(tone, text)| match tone {
                     Tone::Secret => Line::from(Span::styled(
                         format!("  {text}"),
-                        Style::default()
-                            .fg(GREEN)
-                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
                     )),
                     Tone::Head => Line::from(Span::styled(
                         format!("  {text}"),
@@ -1518,7 +1516,12 @@ impl App {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(DIM));
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
     }
 
     fn draw_vault(&self, f: &mut Frame, area: Rect) {
@@ -1528,6 +1531,11 @@ impl App {
             .split(area);
 
         let visible = self.vault.visible();
+        // ширина внутри рамки минус символ выделения
+        let avail = body[0].width.saturating_sub(4) as usize;
+        let name_w = 22.min(avail.saturating_sub(14).max(8));
+        let kind_w = 8.min(avail.saturating_sub(name_w).max(4));
+        let note_w = avail.saturating_sub(name_w + kind_w + 1);
         let items: Vec<ListItem> = if visible.is_empty() {
             vec![ListItem::new(Line::from(Span::styled(
                 if self.vault.entries.is_empty() {
@@ -1541,17 +1549,34 @@ impl App {
             visible
                 .iter()
                 .map(|e| {
-                    ListItem::new(Line::from(vec![
+                    let mut head = vec![
                         Span::styled(
-                            format!(" {:<22}", trunc(&e.name, 22)),
+                            format!("{:<name_w$}", trunc(&e.name, name_w)),
                             Style::default().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!("{:<10}", trunc(&e.kind, 10)),
+                            format!("{:<kind_w$}", trunc(&e.kind, kind_w)),
                             Style::default().fg(CYAN),
                         ),
-                        Span::styled(trunc(&e.note, 28), Style::default().fg(DIM)),
-                    ]))
+                    ];
+                    let mut lines = Vec::new();
+                    head.insert(0, Span::raw(" "));
+                    if e.note.is_empty() {
+                        lines.push(Line::from(head));
+                    } else if e.note.chars().count() <= note_w {
+                        head.push(Span::styled(e.note.clone(), Style::default().fg(DIM)));
+                        lines.push(Line::from(head));
+                    } else {
+                        // не помещается — переносим комментарий на следующие строки
+                        lines.push(Line::from(head));
+                        for chunk in wrap_text(&e.note, avail.saturating_sub(4).max(8)) {
+                            lines.push(Line::from(Span::styled(
+                                format!("   {chunk}"),
+                                Style::default().fg(DIM),
+                            )));
+                        }
+                    }
+                    ListItem::new(lines)
                 })
                 .collect()
         };
@@ -1758,6 +1783,38 @@ fn trunc(s: &str, max: usize) -> String {
     }
 }
 
+/// Перенос длинного текста по словам (для списков, где нет Paragraph::wrap).
+fn wrap_text(s: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in s.split_whitespace() {
+        if cur.is_empty() {
+            cur = word.to_string();
+        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+        while cur.chars().count() > width {
+            let head: String = cur.chars().take(width).collect();
+            out.push(head);
+            cur = cur.chars().skip(width).collect();
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 fn parse_entries(v: &serde_json::Value) -> Vec<VEntry> {
     let Some(arr) = v.get("entries").and_then(|e| e.as_array()) else {
         return Vec::new();
@@ -1875,5 +1932,15 @@ mod tests {
     fn trunc_keeps_short_and_ellipsis_long() {
         assert_eq!(trunc("ab", 4), "ab");
         assert_eq!(trunc("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn wraps_long_text_by_words_and_chars() {
+        assert_eq!(
+            wrap_text("one two three four", 9),
+            vec!["one two", "three", "four"]
+        );
+        assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_text("", 5), vec![""]);
     }
 }
