@@ -44,8 +44,6 @@ enum Kind {
     Seed,
     Convert,
     Vault,
-    StoreAdd,
-    StoreRm,
     StoreSearch,
     StoreExport,
     StorePasswd,
@@ -114,20 +112,8 @@ fn rows() -> Vec<Row> {
         item!(
             Kind::Vault,
             "Записи хранилища",
-            "Браузер сохранённых паролей и ключей: заметки, секрет по запросу, копирование, удаление, фильтр и бэкап.",
-            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, d — удалить, / — фильтр, b — бэкап"
-        ),
-        item!(
-            Kind::StoreAdd,
-            "Добавить запись",
-            "Имя, секрет (скрытый ввод, пусто = сгенерировать) и комментарий, чтобы потом вспомнить, что это.",
-            "enter — имя → секрет → комментарий"
-        ),
-        item!(
-            Kind::StoreRm,
-            "Удалить запись",
-            "Удаляет запись по имени с подтверждением.",
-            "enter — имя записи"
+            "Браузер сохранённых паролей и ключей: просмотр, копирование, добавление (a), удаление (d), фильтр, бэкап.",
+            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, a — добавить, d — удалить, / — фильтр, b — бэкап"
         ),
         item!(
             Kind::StoreSearch,
@@ -260,7 +246,6 @@ enum Flow {
     AddNote,
     Search,
     Filter,
-    RmName,
     InitPass,
     ConvertKey,
 }
@@ -647,18 +632,6 @@ impl App {
                 });
             }
             Kind::Vault => self.open_vault(),
-            Kind::StoreAdd => self.start_add(),
-            Kind::StoreRm => {
-                self.popup = Popup::Input(InputState {
-                    flow: Flow::RmName,
-                    label: "какую запись удалить",
-                    value: String::new(),
-                    secret: false,
-                    name: String::new(),
-                    note: String::new(),
-                    secret_value: String::new(),
-                });
-            }
             Kind::StoreSearch => {
                 self.popup = Popup::Input(InputState {
                     flow: Flow::Search,
@@ -889,17 +862,6 @@ impl App {
                 } else {
                     self.clear_result();
                     self.run_store(vec!["store".into(), "search".into(), q], None, false);
-                }
-            }
-            Flow::RmName => {
-                let name = st.value.trim().to_string();
-                if name.is_empty() {
-                    self.status = "⚠ имя записи пустое".into();
-                } else {
-                    self.popup = Popup::Confirm(ConfirmState {
-                        title: format!("удалить запись «{name}»? enter/y — да, esc — нет"),
-                        name,
-                    });
                 }
             }
             Flow::Filter => {
