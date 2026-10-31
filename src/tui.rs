@@ -46,6 +46,7 @@ enum Kind {
     Vault,
     StoreSearch,
     StoreExport,
+    StoreHint,
     StorePasswd,
     StoreInit,
     Doctor,
@@ -113,7 +114,7 @@ fn rows() -> Vec<Row> {
             Kind::Vault,
             "Записи хранилища",
             "Браузер сохранённых паролей и ключей: просмотр, копирование, добавление (a), удаление (d), фильтр, бэкап.",
-            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, a — добавить, d — удалить, / — фильтр, b — бэкап"
+            "enter — открыть · внутри: ↑↓, r — секрет, c — копировать, a — добавить, d — удалить, / — фильтр, b — бэкап · V — другое хранилище"
         ),
         item!(
             Kind::StoreSearch,
@@ -126,6 +127,12 @@ fn rows() -> Vec<Row> {
             "Экспорт JSON",
             "Выгружает хранилище в JSON; секреты скрыты.",
             "enter — экспорт"
+        ),
+        item!(
+            Kind::StoreHint,
+            "Подсказка к паролю",
+            "Текст, который показывается при вводе пароля и помогает вспомнить. Хранится открыто рядом с хранилищем.",
+            "enter — задать текст (пусто = удалить)"
         ),
         item!(
             Kind::StorePasswd,
@@ -247,6 +254,8 @@ enum Flow {
     Search,
     Filter,
     InitPass,
+    VaultName,
+    HintText,
     ConvertKey,
 }
 
@@ -274,9 +283,15 @@ struct MasterState {
     pending: Pending,
 }
 
+#[derive(Clone)]
+enum ConfirmAction {
+    RemoveEntry(String),
+    CreateVault(String),
+}
+
 struct ConfirmState {
     title: String,
-    name: String,
+    action: ConfirmAction,
 }
 
 enum Popup {
@@ -410,9 +425,10 @@ impl App {
                     _ => self.popup = Popup::Master(st),
                 },
                 Popup::Confirm(st) => match key.code {
-                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('д') => {
-                        self.delete_entry(st.name);
-                    }
+                    KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('д') => match st.action {
+                        ConfirmAction::RemoveEntry(name) => self.delete_entry(name),
+                        ConfirmAction::CreateVault(name) => self.start_init(name),
+                    },
                     _ => {}
                 },
                 Popup::None => {}
@@ -450,6 +466,17 @@ impl App {
                     (self.result_scroll + 5).min(self.result.len().saturating_sub(1))
             }
             KeyCode::PageDown => self.result_scroll = self.result_scroll.saturating_sub(5),
+            KeyCode::Char('V') => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::VaultName,
+                    label: "имя хранилища (personal / team / ...)",
+                    value: String::new(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
+            }
             KeyCode::Char(c) => self.toggle(c),
             KeyCode::Enter => self.activate(term)?,
             _ => {}
@@ -541,9 +568,20 @@ impl App {
                     let name = e.name.clone();
                     self.popup = Popup::Confirm(ConfirmState {
                         title: format!("удалить запись «{name}»? enter/y — да, esc — нет"),
-                        name,
+                        action: ConfirmAction::RemoveEntry(name),
                     });
                 }
+            }
+            KeyCode::Char('V') => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::VaultName,
+                    label: "имя хранилища (personal / team / ...)",
+                    value: String::new(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
             }
             KeyCode::Char('a') => self.start_add(),
             _ => {}
@@ -646,6 +684,17 @@ impl App {
             Kind::StoreExport => {
                 self.clear_result();
                 self.run_store(vec!["store".into(), "export".into()], None, false);
+            }
+            Kind::StoreHint => {
+                self.popup = Popup::Input(InputState {
+                    flow: Flow::HintText,
+                    label: "подсказка к паролю (пусто = удалить)",
+                    value: String::new(),
+                    secret: false,
+                    name: String::new(),
+                    note: String::new(),
+                    secret_value: String::new(),
+                });
             }
             Kind::StorePasswd => {
                 self.run_interactive(term, vec!["store".into(), "passwd".into()]);
@@ -877,10 +926,30 @@ impl App {
                         ..st
                     });
                 } else {
+                    if !st.name.is_empty() {
+                        std::env::set_var("BLACKBOX_VAULT", &st.name);
+                    }
                     self.master = Some(st.value);
                     self.clear_result();
-                    self.run_and_show(vec!["store".into(), "init".into()], None);
+                    let ok = self.run_and_show(vec!["store".into(), "init".into()], None);
+                    if ok {
+                        self.screen = Screen::Home;
+                        self.vault.loaded = false;
+                        self.status = "✓ хранилище создано — запиши мнемонику из результата".into();
+                    }
                 }
+            }
+            Flow::HintText => {
+                let text = st.value.trim().to_string();
+                self.clear_result();
+                self.run_and_show(
+                    vec!["store".into(), "hint".into(), "--set".into(), text],
+                    None,
+                );
+            }
+            Flow::VaultName => {
+                let name = st.value.trim().to_string();
+                self.switch_vault(&name);
             }
             Flow::AddName => {
                 let name = st.value.trim().to_string();
@@ -941,6 +1010,16 @@ impl App {
     }
 
     fn open_vault(&mut self) {
+        let name = crate::vault::vault_name();
+        if !crate::vault::vault_exists(&name) {
+            self.popup = Popup::Confirm(ConfirmState {
+                title: format!(
+                    "хранилище «{name}» не найдено — создать его и задать пароль? enter/y — да, esc — нет"
+                ),
+                action: ConfirmAction::CreateVault(name),
+            });
+            return;
+        }
         if self.master.is_none() {
             self.popup = Popup::Master(MasterState {
                 value: String::new(),
@@ -949,6 +1028,31 @@ impl App {
             return;
         }
         self.refresh_vault(true);
+    }
+
+    fn start_init(&mut self, name: String) {
+        self.popup = Popup::Input(InputState {
+            flow: Flow::InitPass,
+            label: "новый мастер-пароль (мин. 8 символов)",
+            value: String::new(),
+            secret: true,
+            name,
+            note: String::new(),
+            secret_value: String::new(),
+        });
+    }
+
+    fn switch_vault(&mut self, name: &str) {
+        if !crate::vault::valid_name(name) {
+            self.status = "⚠ имя: буквы, цифры, - и _ (до 40)".into();
+            return;
+        }
+        std::env::set_var("BLACKBOX_VAULT", name);
+        self.master = None;
+        self.vault = VaultState::default();
+        self.screen = Screen::Home;
+        self.clear_result();
+        self.status = format!("хранилище: {name}");
     }
 
     fn refresh_vault(&mut self, enter: bool) {
@@ -1231,6 +1335,10 @@ impl App {
             Span::styled(
                 format!("  v{}", env!("CARGO_PKG_VERSION")),
                 Style::default().fg(DIM),
+            ),
+            Span::styled(
+                format!("  [{}]", crate::vault::vault_name()),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
             ),
             Span::styled("  ·  локальный менеджер секретов", Style::default().fg(DIM)),
         ]);
@@ -1663,10 +1771,10 @@ impl App {
             (Popup::Master(_), _) => "enter — разблокировать   esc — отмена",
             (Popup::Confirm(_), _) => "enter/y — да   esc — нет",
             (Popup::None, Screen::Vault) => {
-                "↑↓ выбор   r — секрет   c — копировать   d — удалить   a — добавить   / — фильтр   b — бэкап   esc — назад"
+                "↑↓ выбор   r — секрет   c — копировать   a — добавить   d — удалить   / — фильтр   b — бэкап   V — другое хранилище   esc — назад"
             }
             (Popup::None, Screen::Home) => {
-                "↑↓ выбор   ←→ параметр   enter — выполнить   ctrl+s — сохранить   q — выход"
+                "↑↓ выбор   ←→ параметр   enter — выполнить   ctrl+s — сохранить   V — хранилище   q — выход"
             }
         };
         f.render_widget(
@@ -1706,17 +1814,32 @@ impl App {
                 };
                 (" ВВОД ".to_string(), format!("{}\n\n{value}▌", st.label))
             }
-            Popup::Master(st) => (
-                " МАСТЕР-ПАРОЛЬ ".to_string(),
-                format!(
-                    "введи мастер-пароль хранилища\n\n{}▌",
+            Popup::Master(st) => {
+                let mut body = format!(
+                    "хранилище [{}]\nвведи мастер-пароль\n\n{}▌",
+                    crate::vault::vault_name(),
                     "•".repeat(st.value.chars().count())
-                ),
-            ),
+                );
+                if let Ok(Some(h)) = crate::vault::hint() {
+                    body.push_str(&format!("\n\nподсказка: {h}"));
+                }
+                if std::fs::read(crate::vault::vault_path())
+                    .map(|b| crate::vault::recovery_available(&b))
+                    .unwrap_or(false)
+                {
+                    body.push_str("\n\nзабыл пароль: blackbox store recover (мнемоника)");
+                }
+                (" МАСТЕР-ПАРОЛЬ ".to_string(), body)
+            }
             Popup::Confirm(st) => (" ПОДТВЕРЖДЕНИЕ ".to_string(), st.title.clone()),
         };
 
-        let area = centered(f.area(), 66, 7);
+        let height = if matches!(self.popup, Popup::Master(_)) {
+            10
+        } else {
+            7
+        };
+        let area = centered(f.area(), 66, height);
         f.render_widget(Clear, area);
         let block = Block::default()
             .title(Line::from(Span::styled(

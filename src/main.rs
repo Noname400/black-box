@@ -35,9 +35,20 @@ use colored::Colorize;
        \x20 blackbox gen sol --n 3 --save mykeys\n\
        \x20 blackbox gen ssh --name myvps --out ~/.ssh/keys/myvps.pk --save vps\n\
        \x20 blackbox key <приватник>\n\
-       \x20 blackbox store ls\n"
+       \\x20 blackbox store ls\\n\
+       \\x20 blackbox --vault team store ls   # именованное хранилище\\n\
+       \\x20 blackbox store recover            # забыл пароль: мнемоника\\n"
 )]
 struct Cli {
+    /// Имя хранилища (файл vaults/<имя>.blk); по умолчанию personal
+    #[arg(
+        long,
+        global = true,
+        default_value = "personal",
+        env = "BLACKBOX_VAULT",
+        value_name = "NAME"
+    )]
+    vault: String,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -74,6 +85,8 @@ enum Command {
         #[arg(long)]
         stdin: bool,
     },
+    /// Список хранилищ (файлы vaults/*.blk) и их пути
+    Vaults,
     /// Зашифрованное хранилище (~/.blackbox) — память для паролей и ключей
     Store {
         #[command(subcommand)]
@@ -198,7 +211,22 @@ enum GenAction {
 #[derive(Subcommand)]
 enum StoreAction {
     /// Инициализировать хранилище (создать мастер-пароль)
-    Init,
+    Init {
+        /// Подсказка к паролю (хранится открыто рядом с хранилищем)
+        #[arg(long, value_name = "TEXT")]
+        hint: Option<String>,
+        /// Не создавать мнемонику восстановления
+        #[arg(long)]
+        no_recovery: bool,
+    },
+    /// Восстановить доступ по мнемонике (задать новый пароль)
+    Recover,
+    /// Показать или задать подсказку к паролю
+    Hint {
+        /// Задать новую подсказку (пусто = удалить)
+        #[arg(long, value_name = "TEXT")]
+        set: Option<String>,
+    },
     /// Добавить запись (секрет спросит скрыто, если не передан)
     Add {
         /// Имя записи
@@ -249,7 +277,7 @@ enum StoreAction {
         #[arg(long)]
         with_secrets: bool,
     },
-    /// Зашифрованный бэкап vault.blk (хранится 10 последних)
+    /// Бэкап файла хранилища (хранится 10 последних)
     Backup,
     /// Сменить мастер-пароль
     Passwd,
@@ -257,6 +285,14 @@ enum StoreAction {
 
 fn main() {
     let cli = Cli::parse();
+    if !vault::valid_name(&cli.vault) {
+        eprintln!(
+            "{}",
+            "✗ имя хранилища: только буквы, цифры, - и _ (до 40 символов)".red()
+        );
+        std::process::exit(2);
+    }
+    std::env::set_var("BLACKBOX_VAULT", &cli.vault);
     let res = match cli.command {
         None => tui::run(),
         Some(Command::Pw { action }) => cmd_pw(action),
@@ -269,6 +305,7 @@ fn main() {
             note,
             stdin,
         }) => cmd_key(&secret.join(" "), &coin, &to, save, &note, stdin),
+        Some(Command::Vaults) => vault::print_vaults(),
         Some(Command::Store { action }) => cmd_store(action),
         Some(Command::Completions { shell }) => cmd_completions(&shell),
         Some(Command::Doctor) => cmd_doctor(),
@@ -433,7 +470,15 @@ fn cmd_key(
 
 fn cmd_store(action: StoreAction) -> Result<()> {
     match action {
-        StoreAction::Init => vault::init()?,
+        StoreAction::Init { hint, no_recovery } => vault::init(hint, !no_recovery)?,
+        StoreAction::Recover => vault::recover()?,
+        StoreAction::Hint { set } => match set {
+            Some(text) => vault::set_hint(&text)?,
+            None => match vault::hint()? {
+                Some(h) => println!("{}", format!("  подсказка: {h}").dimmed()),
+                None => println!("{}", "  подсказки нет".dimmed()),
+            },
+        },
         StoreAction::Add {
             name,
             kind,
@@ -515,6 +560,13 @@ fn cmd_doctor() -> Result<()> {
     );
     println!("  путь к хранилищу   : {}", vpath.display());
     println!(
+        "  BLACKBOX_HOME      : {}",
+        match std::env::var("BLACKBOX_HOME") {
+            Ok(d) if !d.trim().is_empty() => format!("{d} (общий каталог)"),
+            _ => "не задан (домашний каталог пользователя)".to_string(),
+        }
+    );
+    println!(
         "  BLACKBOX_MASTER    : {}",
         if std::env::var("BLACKBOX_MASTER").is_ok() {
             "задан (подстановка без промпта)".to_string()
@@ -527,7 +579,9 @@ fn cmd_doctor() -> Result<()> {
         if clipboard_available() {
             "доступен ✓".green().to_string()
         } else {
-            "не найден (pbcopy/wl-copy/xclip)".yellow().to_string()
+            "не найден (pbcopy / wl-copy / xclip / clip.exe)"
+                .yellow()
+                .to_string()
         }
     );
     println!();
@@ -546,15 +600,16 @@ fn cmd_doctor() -> Result<()> {
     Ok(())
 }
 
-/// Копирование в буфер обмена: macOS pbcopy; Linux wl-copy/xclip; Windows clip.
+/// Копирование в буфер обмена: macOS pbcopy; Linux wl-copy/xclip; Windows clip.exe.
 fn clipboard_set(s: &str) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let candidates: [(&str, &[&str]); 4] = [
-        ("/usr/bin/pbcopy", &[]),
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("clip.exe", &[]), // Windows
+    let candidates: [(&str, &[&str]); 5] = [
+        ("pbcopy", &[]),                         // macOS
+        ("wl-copy", &[]),                        // Wayland
+        ("xclip", &["-selection", "clipboard"]), // X11
+        ("clip.exe", &[]),                       // Windows
+        ("termux-clipboard-set", &[]),           // Termux
     ];
     for (bin, args) in candidates {
         let mut cmd = Command::new(bin);
@@ -571,7 +626,9 @@ fn clipboard_set(s: &str) -> Result<()> {
             }
         }
     }
-    anyhow::bail!("не найден рабочий инструмент буфера обмена (pbcopy / wl-copy / xclip)")
+    anyhow::bail!(
+        "не найден рабочий инструмент буфера обмена (pbcopy / wl-copy / xclip / clip.exe)"
+    )
 }
 
 /// Копирование секрета + автоочистка буфера через 30 с (секрет не должен жить в clipboard вечно).
@@ -590,7 +647,15 @@ pub fn clipboard_copy(s: &str) -> Result<()> {
 
 fn clipboard_available() -> bool {
     use std::process::{Command, Stdio};
-    ["/usr/bin/pbcopy", "wl-copy", "xclip"].iter().any(|bin| {
+    [
+        "pbcopy",
+        "wl-copy",
+        "xclip",
+        "clip.exe",
+        "termux-clipboard-set",
+    ]
+    .iter()
+    .any(|bin| {
         Command::new(bin)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

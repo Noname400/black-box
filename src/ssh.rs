@@ -207,13 +207,33 @@ fn write_private_file(path: &PathBuf, pem: &str) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    restrict_to_current_user(path);
     Ok(())
 }
 
+/// Windows: снять наследование ACL и оставить доступ только текущему пользователю.
+#[cfg(windows)]
+fn restrict_to_current_user(path: &PathBuf) {
+    use std::process::{Command, Stdio};
+    let Ok(user) = std::env::var("USERNAME") else {
+        return;
+    };
+    if user.is_empty() {
+        return;
+    }
+    let _ = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &format!("{user}:F")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn expand_tilde(p: &str) -> PathBuf {
-    if let Some(rest) = p.strip_prefix("~/") {
-        if let Ok(h) = std::env::var("HOME") {
-            return PathBuf::from(h).join(rest);
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        if let Some(h) = dirs::home_dir() {
+            return h.join(rest);
         }
     }
     PathBuf::from(p)
@@ -417,8 +437,8 @@ mod tests {
     #[test]
     fn expand_tilde_uses_home() {
         let p = expand_tilde("~/.ssh/id_test");
-        let home = std::env::var("HOME").unwrap();
-        assert_eq!(p, PathBuf::from(home).join(".ssh/id_test"));
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(p, home.join(".ssh/id_test"));
         assert_eq!(expand_tilde("/tmp/x"), PathBuf::from("/tmp/x"));
         assert_eq!(expand_tilde("rel/x"), PathBuf::from("rel/x"));
     }
