@@ -276,6 +276,7 @@ enum Pending {
         reload: bool,
     },
     LoadVault,
+    Unlock,
 }
 
 struct MasterState {
@@ -351,6 +352,20 @@ impl App {
         let backend = CrosstermBackend::new(stdout);
         let mut term = Terminal::new(backend)?;
         term.clear()?;
+
+        // Пароль спрашивается один раз за сессию: сразу при входе, если хранилище есть.
+        if let Ok(m) = std::env::var("BLACKBOX_MASTER") {
+            if !m.is_empty() {
+                self.master = Some(m);
+            }
+        }
+        if self.master.is_none() && crate::vault::vault_exists(&crate::vault::vault_name()) {
+            self.popup = Popup::Master(MasterState {
+                value: String::new(),
+                pending: Pending::Unlock,
+            });
+        }
+
         let res = self.event_loop(&mut term);
         terminal::disable_raw_mode()?;
         execute!(term.backend_mut(), terminal::LeaveAlternateScreen)?;
@@ -404,6 +419,16 @@ impl App {
                             self.master = Some(std::mem::take(&mut st.value));
                             match st.pending {
                                 Pending::LoadVault => self.refresh_vault(true),
+                                Pending::Unlock => {
+                                    self.refresh_vault(false);
+                                    if self.master.is_none() {
+                                        self.status = "⚠ неверный пароль — попробуй ещё раз".into();
+                                        self.popup = Popup::Master(MasterState {
+                                            value: String::new(),
+                                            pending: Pending::Unlock,
+                                        });
+                                    }
+                                }
                                 Pending::Store {
                                     args,
                                     stdin,
@@ -1074,14 +1099,15 @@ impl App {
                         self.status = format!("✓ записей: {}", self.vault.entries.len());
                     }
                     Err(e) => {
-                        self.master = None;
                         self.fail(format!("не удалось разобрать экспорт: {e}"));
                     }
                 }
             }
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                self.master = None;
+                if is_auth_error(&err) {
+                    self.master = None;
+                }
                 self.fail(if err.is_empty() {
                     "хранилище недоступно".to_string()
                 } else {
@@ -1229,7 +1255,9 @@ impl App {
                     self.status = "✓ готово".into();
                     true
                 } else {
-                    self.master = None;
+                    if is_auth_error(&stderr) {
+                        self.master = None;
+                    }
                     self.status = "✗ ошибка — смотри результат".into();
                     false
                 }
@@ -1634,6 +1662,7 @@ impl App {
                     if e.note.is_empty() {
                         lines.push(Line::from(head));
                     } else if e.note.chars().count() <= note_w {
+                        head.push(Span::raw(" "));
                         head.push(Span::styled(e.note.clone(), Style::default().fg(DIM)));
                         lines.push(Line::from(head));
                     } else {
@@ -1868,6 +1897,12 @@ fn trunc(s: &str, max: usize) -> String {
     }
 }
 
+/// Ошибка именно про пароль/расшифровку — только тогда сбрасываем сессию.
+fn is_auth_error(s: &str) -> bool {
+    let l = s.to_lowercase();
+    l.contains("неверный пароль") || l.contains("неверный мастер-пароль")
+}
+
 /// Перенос длинного текста по словам (для списков, где нет Paragraph::wrap).
 fn wrap_text(s: &str, width: usize) -> Vec<String> {
     if width == 0 {
@@ -2011,6 +2046,15 @@ mod tests {
         assert_eq!(e[0].note, "личная почта");
         assert_eq!(e[0].fields.len(), 2);
         assert!(parse_entries(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn auth_error_detection() {
+        assert!(is_auth_error(
+            "неверный пароль / мнемоника (или файл повреждён)"
+        ));
+        assert!(!is_auth_error("запись «mail» уже есть"));
+        assert!(!is_auth_error(""));
     }
 
     #[test]
