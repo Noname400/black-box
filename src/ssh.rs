@@ -189,32 +189,59 @@ use crate::SshOpts;
 use colored::Colorize;
 use std::path::PathBuf;
 
-fn write_private_file(path: &PathBuf, pem: &str) -> Result<()> {
-    if path.exists() {
-        anyhow::bail!(
-            "файл уже существует: {} — не перезаписываем (задай другой --out)",
-            path.display()
-        );
+pub(crate) fn write_pair(path: &std::path::Path, pair: &SshKeyPair) -> Result<PathBuf> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    let mut public = path.as_os_str().to_owned();
+    public.push(".pub");
+    let public = PathBuf::from(public);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    if let Some(par) = path.parent() {
-        if !par.as_os_str().is_empty() && !par.exists() {
-            std::fs::create_dir_all(par)?;
+    // create_new защищает и от гонки при создании, и от битых симлинков.
+    let create = |path: &std::path::Path, options: &mut OpenOptions| -> Result<_> {
+        match options.write(true).create_new(true).open(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::bail!(
+                    "файл уже существует: {} — не перезаписываем",
+                    path.display()
+                )
+            }
+            result => Ok(result?),
         }
-    }
-    std::fs::write(path, pem)?;
+    };
+    let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut private = create(path, &mut options)?;
     #[cfg(windows)]
     restrict_to_current_user(path);
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut file = create(&public, &mut OpenOptions::new())?;
+        if let Err(e) = private
+            .write_all(pair.private_pem.as_bytes())
+            .and_then(|_| writeln!(file, "{}", pair.public_line))
+        {
+            drop(file);
+            let _ = fs::remove_file(&public);
+            return Err(e.into());
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        drop(private);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(public)
 }
 
 /// Windows: снять наследование ACL и оставить доступ только текущему пользователю.
 #[cfg(windows)]
-fn restrict_to_current_user(path: &PathBuf) {
+fn restrict_to_current_user(path: &std::path::Path) {
     use std::process::{Command, Stdio};
     let Ok(user) = std::env::var("USERNAME") else {
         return;
@@ -277,13 +304,7 @@ pub fn cmd_ssh(o: SshOpts) -> Result<()> {
             } else {
                 expand_tilde(base)
             };
-            write_private_file(&path, &kp.private_pem)?;
-            let pub_path = {
-                let mut s = path.clone().into_os_string();
-                s.push(".pub");
-                PathBuf::from(s)
-            };
-            std::fs::write(&pub_path, format!("{}\n", kp.public_line))?;
+            let pub_path = write_pair(&path, &kp)?;
             written.push(path.clone());
             println!(
                 "{}",

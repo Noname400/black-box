@@ -10,13 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
+pub mod ui;
+
 const MAGIC: &[u8; 4] = b"BLKX";
 const VERSION: u8 = 3;
 const V2: u8 = 2;
 const WRAP_LEN: usize = 48; // 32 DEK + 16 tag
 const FLAG_RECOVERY: u8 = 1;
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -25,6 +27,8 @@ pub struct Entry {
     #[serde(default)]
     pub fields: Vec<(String, String)>,
     pub created: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -82,7 +86,7 @@ pub fn list_vaults() -> Vec<(String, u64)> {
     if let Ok(rd) = std::fs::read_dir(vaults_dir()) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().map(|x| x == "blk").unwrap_or(false) {
+            if p.extension().is_some_and(|x| x == "blk") && p.is_file() {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     let size = e.metadata().map(|m| m.len()).unwrap_or(0);
                     out.push((stem.to_string(), size));
@@ -118,15 +122,21 @@ fn dir_ready() -> Result<()> {
 
 /// Создать каталоги и перенести старый одиночный `vault.blk` в `vaults/personal.blk`.
 pub fn ensure_layout() -> Result<()> {
+    prepare_layout(true)
+}
+
+fn prepare_layout(announce: bool) -> Result<()> {
     dir_ready()?;
     let legacy = vault_dir().join("vault.blk");
     let target = vaults_dir().join("personal.blk");
     if legacy.exists() && !target.exists() {
         std::fs::rename(&legacy, &target)?;
-        eprintln!(
-            "{}",
-            "  ↻ старый vault.blk перенесён в vaults/personal.blk".dimmed()
-        );
+        if announce {
+            eprintln!(
+                "{}",
+                "  ↻ старый vault.blk перенесён в vaults/personal.blk".dimmed()
+            );
+        }
     }
     Ok(())
 }
@@ -197,6 +207,9 @@ fn parse_v3(blob: &[u8]) -> Result<V3<'_>> {
     let wrap_pw = &blob[pos..pos + WRAP_LEN];
     pos += WRAP_LEN;
     let rec = if flags & FLAG_RECOVERY != 0 {
+        if blob.len() < pos + 16 + 24 + WRAP_LEN + 24 {
+            bail!("повреждён блок восстановления");
+        }
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&blob[pos..pos + 16]);
         pos += 16;
@@ -334,13 +347,6 @@ fn decrypt(blob: &[u8], password: &str) -> Result<Vault> {
     }
 
     // v1/v2: ключ напрямую из пароля.
-    if file_version < V2 {
-        eprintln!(
-            "{}",
-            format!("  формат хранилища v{file_version} — будет обновлён при первой записи")
-                .dimmed()
-        );
-    }
     let mut salt = [0u8; 16];
     salt.copy_from_slice(&blob[5..21]);
     let nonce = &blob[21..45];
@@ -380,12 +386,20 @@ fn master_password() -> Result<String> {
     ask(&format!("Мастер-пароль [{}]: ", vault_name()))
 }
 
+fn validate_password(password: &str) -> Result<()> {
+    if password.chars().count() < 8 {
+        bail!("слишком короткий пароль — минимум 8 символов");
+    }
+    Ok(())
+}
+
 fn master_password_new() -> Result<String> {
     if let Ok(p) = std::env::var("BLACKBOX_MASTER") {
         eprintln!(
             "{}",
             "  ⚠ мастер-пароль взят из BLACKBOX_MASTER: он виден в окружении процесса — используй осознанно".dimmed()
         );
+        validate_password(&p)?;
         return Ok(p);
     }
     loop {
@@ -393,7 +407,7 @@ fn master_password_new() -> Result<String> {
             "Новый мастер-пароль [{}] (мин. 8 символов): ",
             vault_name()
         ))?;
-        if a.len() < 8 {
+        if validate_password(&a).is_err() {
             eprintln!("{}", "  слишком короткий — минимум 8 символов".yellow());
             continue;
         }
@@ -410,12 +424,19 @@ fn master_password_new() -> Result<String> {
 
 fn write_blob(blob: &[u8], path: &std::path::Path) -> Result<()> {
     rotate_backups(path)?;
-    let tmp = path.with_extension("blk.tmp");
+    write_atomic(blob, path, false)
+}
+
+fn write_new(blob: &[u8], path: &std::path::Path) -> Result<()> {
+    write_atomic(blob, path, true)
+}
+
+fn write_atomic(blob: &[u8], path: &std::path::Path, new_only: bool) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
     {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp)?;
         f.write_all(blob)?;
         f.sync_all()?;
@@ -426,7 +447,14 @@ fn write_blob(blob: &[u8], path: &std::path::Path) -> Result<()> {
         let mode = if shared() { 0o660 } else { 0o600 };
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
     }
-    std::fs::rename(&tmp, path)?;
+    if new_only {
+        // В отличие от rename, не заменяет файл, созданный конкурентно.
+        let result = std::fs::hard_link(&tmp, path);
+        let _ = std::fs::remove_file(tmp);
+        result?;
+    } else {
+        std::fs::rename(&tmp, path)?;
+    }
     #[cfg(windows)]
     restrict_to_current_user(path);
     Ok(())
@@ -469,13 +497,20 @@ fn load() -> Result<(Vault, String)> {
     let path = vault_path();
     if !path.exists() {
         bail!(
-            "хранилище «{}» не создано — создай его: blackbox --vault {} store init",
-            vault_name(),
+            "хранилище «{}» не создано — создай его: blackbox store init",
             vault_name()
         );
     }
     let blob = std::fs::read(&path)?;
     let pw = master_password()?;
+    let file_version = *blob.get(4).unwrap_or(&0);
+    if file_version < V2 {
+        eprintln!(
+            "{}",
+            format!("  формат хранилища v{file_version} — будет обновлён при первой записи")
+                .dimmed()
+        );
+    }
     let v = decrypt(&blob, &pw)?;
     Ok((v, pw))
 }
@@ -535,52 +570,7 @@ fn restrict_to_current_user(path: &std::path::Path) {
 /// Бэкап: копия зашифрованного файла в `vaults/backups` (хранится 10 последних на хранилище).
 /// Мастер-пароль не нужен — файл уже зашифрован.
 pub fn backup() -> Result<()> {
-    let path = vault_path();
-    if !path.exists() {
-        bail!(
-            "хранилище «{}» ещё не создано — сначала задай мастер-пароль: blackbox --vault {} store init",
-            vault_name(),
-            vault_name()
-        );
-    }
-    let dir = vaults_dir().join("backups");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if shared() { 0o770 } else { 0o700 };
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
-    }
-    let ts = Local::now().format("%Y%m%d-%H%M%S");
-    let dst = dir.join(format!("{}-{ts}.blk", vault_name()));
-    std::fs::copy(&path, &dst)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if shared() { 0o660 } else { 0o600 };
-        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(mode));
-    }
-    #[cfg(windows)]
-    restrict_to_current_user(&dst);
-    // ротация: 10 последних копий этого хранилища
-    let prefix = format!("{}-", vault_name());
-    let mut list: Vec<PathBuf> = std::fs::read_dir(&dir)?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| {
-            p.extension().map(|e| e == "blk").unwrap_or(false)
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with(&prefix))
-                    .unwrap_or(false)
-        })
-        .collect();
-    list.sort();
-    while list.len() > 10 {
-        if let Some(old) = list.first().cloned() {
-            let _ = std::fs::remove_file(old);
-            list.remove(0);
-        }
-    }
+    let dst = ui::backup()?;
     println!(
         "{}",
         format!(
@@ -604,12 +594,19 @@ fn new_id(vault: &Vault) -> String {
 
 /// Поля-секреты: приватники, сиды, форматы ключей — скрыты в get/export без reveal.
 /// Публичные поля (адреса, публичные ключи) — открыты всегда.
-fn is_sensitive_field(label: &str) -> bool {
+pub(crate) fn is_sensitive_field(label: &str) -> bool {
     let l = label.to_lowercase();
     if l.contains("публичный") || l.contains("адрес") {
         return false;
     }
     [
+        "парол",
+        "password",
+        "secret",
+        "токен",
+        "token",
+        "api key",
+        "api_key",
         "мнемоник",
         "mnemonic",
         "секрет",
@@ -664,21 +661,44 @@ fn pick(vault: &Vault, name: &str) -> Result<usize> {
     }
 }
 
+fn create_vault(pw: &str, hint: &str, recovery: bool) -> Result<Option<bip39::Mnemonic>> {
+    validate_password(pw)?;
+    prepare_layout(false)?;
+    let path = vault_path();
+    if path.exists() {
+        bail!("хранилище «{}» уже существует", vault_name());
+    }
+    let mnemonic = if recovery {
+        Some(
+            bip39::Mnemonic::generate_in(bip39::Language::English, 24)
+                .map_err(|e| anyhow!("не удалось сгенерировать мнемонику: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let entropy = mnemonic.as_ref().map(|m| m.to_entropy());
+    let blob = encrypt_v3(
+        &Vault {
+            version: 3,
+            entries: vec![],
+        },
+        pw,
+        entropy.as_deref(),
+    )?;
+    write_new(&blob, &path)?;
+    if let Err(err) = ui::set_hint(hint) {
+        std::fs::remove_file(path)?;
+        return Err(err);
+    }
+    Ok(mnemonic)
+}
+
 /// Инициализация нового именованного хранилища (с подсказкой и мнемоникой восстановления).
 pub fn init(hint_arg: Option<String>, recovery: bool) -> Result<()> {
     ensure_layout()?;
     let path = vault_path();
     if path.exists() {
-        eprintln!(
-            "{}",
-            format!(
-                "  хранилище «{}» уже существует: {} (смена пароля: blackbox store passwd)",
-                vault_name(),
-                path.display()
-            )
-            .yellow()
-        );
-        return Ok(());
+        bail!("хранилище «{}» уже существует", vault_name());
     }
     let pw = master_password_new()?;
     let hint_text = match hint_arg {
@@ -694,27 +714,7 @@ pub fn init(hint_arg: Option<String>, recovery: bool) -> Result<()> {
             }
         },
     };
-    let mnemonic = if recovery {
-        Some(
-            bip39::Mnemonic::generate_in(bip39::Language::English, 24)
-                .map_err(|e| anyhow!("не удалось сгенерировать мнемонику: {e}"))?,
-        )
-    } else {
-        None
-    };
-    let entropy = mnemonic.as_ref().map(|m| m.to_entropy());
-    let blob = encrypt_v3(
-        &Vault {
-            version: 3,
-            entries: vec![],
-        },
-        &pw,
-        entropy.as_deref(),
-    )?;
-    write_blob(&blob, &path)?;
-    if !hint_text.trim().is_empty() {
-        set_hint(&hint_text)?;
-    }
+    let mnemonic = create_vault(&pw, &hint_text, recovery)?;
     println!(
         "{}",
         format!(
@@ -754,6 +754,23 @@ pub fn init(hint_arg: Option<String>, recovery: bool) -> Result<()> {
     Ok(())
 }
 
+fn unlock_recovery(blob: &[u8], words: &str) -> Result<([u8; 32], Vault)> {
+    let m = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, words.trim())
+        .map_err(|e| anyhow!("мнемоника не распознана: {e}"))?;
+    let entropy = m.to_entropy();
+    let env = parse_v3(blob)?;
+    let (salt, nonce, wrap) = env.rec.ok_or_else(|| anyhow!("нет блока восстановления"))?;
+    let kek = kdf_bytes(&entropy, &salt, VERSION);
+    let dek_vec = open(&kek, &nonce, wrap)?;
+    if dek_vec.len() != 32 {
+        bail!("повреждён конверт ключа");
+    }
+    let mut dek = [0u8; 32];
+    dek.copy_from_slice(&dek_vec);
+    let vault = decrypt_data(&dek, &env.nonce_data, env.ct)?;
+    Ok((dek, vault))
+}
+
 /// Восстановление доступа по мнемонике: расшифровать, задать новый пароль.
 pub fn recover() -> Result<()> {
     ensure_layout()?;
@@ -772,19 +789,7 @@ pub fn recover() -> Result<()> {
         println!("{}", format!("  подсказка к паролю: {h}").dimmed());
     }
     let words = ask("Мнемоника восстановления (24 слова): ")?;
-    let m = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, words.trim())
-        .map_err(|e| anyhow!("мнемоника не распознана: {e}"))?;
-    let entropy = m.to_entropy();
-    let env = parse_v3(&blob)?;
-    let (salt, nonce, wrap) = env.rec.ok_or_else(|| anyhow!("нет блока восстановления"))?;
-    let kek = kdf_bytes(&entropy, &salt, VERSION);
-    let dek_vec = open(&kek, &nonce, wrap)?;
-    if dek_vec.len() != 32 {
-        bail!("повреждён конверт ключа");
-    }
-    let mut dek = [0u8; 32];
-    dek.copy_from_slice(&dek_vec);
-    let vault = decrypt_data(&dek, &env.nonce_data, env.ct)?;
+    let (dek, vault) = unlock_recovery(&blob, &words)?;
     println!(
         "{}",
         format!("  ✓ мнемоника верна, записей: {}", vault.entries.len()).green()
@@ -814,24 +819,13 @@ pub fn hint() -> Result<Option<String>> {
 }
 
 pub fn set_hint(text: &str) -> Result<()> {
-    dir_ready()?;
-    let p = hint_path();
+    ui::set_hint(text)?;
     if text.trim().is_empty() {
-        let _ = std::fs::remove_file(&p);
         println!("{}", "  ✓ подсказка удалена".green());
     } else {
-        std::fs::write(&p, format!("{}\n", text.trim()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if shared() { 0o660 } else { 0o600 };
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode));
-        }
-        #[cfg(windows)]
-        restrict_to_current_user(&p);
         println!(
             "{}",
-            format!("  ✓ подсказка сохранена: {}", p.display()).green()
+            format!("  ✓ подсказка сохранена: {}", hint_path().display()).green()
         );
     }
     Ok(())
@@ -867,38 +861,62 @@ pub fn print_vaults() -> Result<()> {
     println!();
     println!(
         "{}",
-        "  перенос: скопируй нужный .blk на флешку и открой: blackbox --vault <имя>".dimmed()
+        "  перенос: скопируй .blk в каталог vaults и выбери базу при запуске blackbox".dimmed()
     );
     Ok(())
 }
 
-/// Добавить запись (создаёт хранилище при первом использовании).
+/// Добавить запись.
 pub fn add_entry(name: &str, kind: &str, secret: &str, fields: &[(String, String)]) -> Result<()> {
-    if secret.is_empty() {
+    let (mut vault, pw) = load()?;
+    save_entry(
+        &mut vault,
+        Entry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            secret: secret.to_string(),
+            fields: fields.to_vec(),
+            ..Entry::default()
+        },
+    )?;
+    persist(&vault, &pw)
+}
+
+fn exact_id(vault: &Vault, id: &str) -> Result<usize> {
+    vault
+        .entries
+        .iter()
+        .position(|e| !id.is_empty() && e.id == id)
+        .ok_or_else(|| anyhow!("запись с таким id не найдена"))
+}
+
+fn save_entry(vault: &mut Vault, mut entry: Entry) -> Result<()> {
+    if entry.secret.is_empty() {
         bail!("пустой секрет — нечего сохранять");
     }
-    let (mut vault, pw) = load()?;
+    if entry.name.trim().is_empty() {
+        bail!("укажите имя записи");
+    }
+    let name = entry.name.to_lowercase();
     if vault
         .entries
         .iter()
-        .any(|e| e.name.to_lowercase() == name.to_lowercase())
+        .any(|e| e.id != entry.id && e.name.to_lowercase() == name)
     {
-        bail!("запись «{name}» уже есть — удалите её: blackbox store rm {name}");
+        bail!("запись «{}» уже есть", entry.name);
     }
-    let fields: Vec<(String, String)> = fields
-        .iter()
-        .filter(|(l, v)| !v.is_empty() && !l.is_empty())
-        .cloned()
-        .collect();
-    vault.entries.push(Entry {
-        id: new_id(&vault),
-        name: name.to_string(),
-        kind: kind.to_string(),
-        secret: secret.to_string(),
-        fields,
-        created: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-    });
-    persist(&vault, &pw)?;
+    entry
+        .fields
+        .retain(|(label, value)| !value.is_empty() && !label.is_empty());
+    if entry.id.is_empty() {
+        entry.id = new_id(vault);
+        entry.created = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        vault.entries.push(entry);
+    } else {
+        let i = exact_id(vault, &entry.id)?;
+        entry.created.clone_from(&vault.entries[i].created);
+        vault.entries[i] = entry;
+    }
     Ok(())
 }
 
@@ -1018,7 +1036,9 @@ pub fn search(query: &str) -> Result<()> {
         .filter(|e| {
             e.name.to_lowercase().contains(&q)
                 || e.kind.to_lowercase().contains(&q)
-                || e.fields.iter().any(|(_, v)| v.to_lowercase().contains(&q))
+                || e.fields
+                    .iter()
+                    .any(|(k, v)| !is_sensitive_field(k) && v.to_lowercase().contains(&q))
         })
         .collect();
     if hits.is_empty() {
@@ -1037,17 +1057,21 @@ pub fn search(query: &str) -> Result<()> {
     Ok(())
 }
 
+fn redact(vault: &mut Vault) {
+    for e in &mut vault.entries {
+        e.secret = "***".into();
+        for (label, value) in &mut e.fields {
+            if is_sensitive_field(label) {
+                *value = "***".into();
+            }
+        }
+    }
+}
+
 pub fn export(with_secrets: bool) -> Result<()> {
     let (mut vault, _) = load()?;
     if !with_secrets {
-        for e in &mut vault.entries {
-            e.secret = "***".into();
-            for (label, value) in &mut e.fields {
-                if is_sensitive_field(label) {
-                    *value = "***".into();
-                }
-            }
-        }
+        redact(&mut vault);
         eprintln!(
             "{}",
             "  (секреты и чувствительные поля — мнемоники и т.п. — скрыты; для бэкапа с секретами — флаг --with-secrets)".yellow()
@@ -1062,13 +1086,21 @@ pub fn export(with_secrets: bool) -> Result<()> {
     Ok(())
 }
 
+fn replace_password(blob: &[u8], vault: &Vault, old_pw: &str, new_pw: &str) -> Result<()> {
+    let new_blob = if blob.get(4) == Some(&VERSION) {
+        rewrap_password(blob, old_pw, new_pw)?
+    } else {
+        encrypt_v3(vault, new_pw, None)?
+    };
+    write_blob(&new_blob, &vault_path())
+}
+
 pub fn change_master() -> Result<()> {
     ensure_layout()?;
     let path = vault_path();
     if !path.exists() {
         bail!(
-            "хранилище «{}» не найдено — создай: blackbox --vault {} store init",
-            vault_name(),
+            "хранилище «{}» не найдено — создай: blackbox store init",
             vault_name()
         );
     }
@@ -1087,12 +1119,7 @@ pub fn change_master() -> Result<()> {
         }
     }
     let new_pw = master_password_new()?;
-    let new_blob = if blob.get(4) == Some(&VERSION) {
-        rewrap_password(&blob, &old_pw, &new_pw)?
-    } else {
-        encrypt_v3(&vault, &new_pw, None)?
-    };
-    write_blob(&new_blob, &path)?;
+    replace_password(&blob, &vault, &old_pw, &new_pw)?;
     println!(
         "{}",
         format!(
@@ -1108,11 +1135,148 @@ pub fn change_master() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn truncated_recovery_header_is_rejected() {
+        let mut blob = vec![0; 118];
+        blob[..4].copy_from_slice(MAGIC);
+        blob[4] = VERSION;
+        blob[5] = FLAG_RECOVERY;
+        assert!(parse_v3(&blob).is_err());
+    }
+
+    // Дочерний процесс не меняет окружение параллельных тестов.
+    fn isolated(test: impl FnOnce()) {
+        if let Some(home) = std::env::var_os("BLACKBOX_TEST_CHILD") {
+            assert_eq!(vault_dir(), PathBuf::from(home));
+            assert_eq!(vault_dir().parent(), Some(std::env::temp_dir().as_path()));
+            test();
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("blackbox-{}", rand::random::<u64>()));
+        std::fs::create_dir(&home).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("BLACKBOX_TEST_CHILD", &home)
+            .env("BLACKBOX_HOME", &home)
+            .env("BLACKBOX_VAULT", "test")
+            .env("BLACKBOX_MASTER", "пароль")
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn cli_rejects_short_unicode_password() {
+        isolated(|| assert!(master_password_new().is_err()));
+    }
+
+    const PW: &str = "пароль12";
+
+    #[test]
+    fn ui_create_and_hint() {
+        isolated(|| {
+            assert!(ui::create("пароль", "").is_err());
+            let words = ui::create(PW, "пример").unwrap();
+            assert_eq!(words.split_whitespace().count(), 24);
+            assert!(ui::create(PW, "замена").is_err());
+            assert!(init(None, true).is_err());
+            assert_eq!(hint().unwrap().as_deref(), Some("пример"));
+            ui::set_hint("").unwrap();
+            assert!(hint().unwrap().is_none());
+            assert!(ui::load(PW).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn ui_edit_export_delete_by_id() {
+        isolated(|| {
+            ui::create(PW, "").unwrap();
+            let mut entry = sample_vault().entries.remove(0);
+            entry.id.clear();
+            entry.created.clear();
+            entry
+                .fields
+                .push(("password".into(), "private-field".into()));
+            ui::save(PW, entry.clone()).unwrap();
+            entry.name = "ТЕСТ".into();
+            assert!(ui::save(PW, entry.clone()).is_err());
+            entry.id = "missing".into();
+            entry.name = "другое".into();
+            assert!(ui::save(PW, entry).is_err());
+            assert!(ui::delete(PW, "тест").is_err());
+            let original = ui::load(PW).unwrap().remove(0);
+            assert!(!original.created.is_empty());
+            assert!(!original.id.is_empty());
+            let mut edited = original.clone();
+            edited.created.clear();
+            edited.name = "другое".into();
+            ui::save(PW, edited).unwrap();
+            let json = ui::export(PW).unwrap();
+            assert!(
+                !json.contains("hunter2")
+                    && !json.contains("abandon")
+                    && !json.contains("private-field")
+            );
+            let export: Vault = serde_json::from_str(&json).unwrap();
+            assert_eq!(export.entries[0].name, "другое");
+            assert_eq!(export.entries[0].created, original.created);
+            assert_eq!(export.entries[0].fields[1].1, "So11");
+            ui::delete(PW, &original.id).unwrap();
+            assert!(ui::load(PW).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn ui_password_rotation_keeps_recovery() {
+        isolated(|| {
+            let words = ui::create(PW, "").unwrap();
+            assert!(ui::change(PW, "пароль").is_err());
+            ui::change(PW, "another-password").unwrap();
+            assert!(ui::load(PW).is_err());
+            ui::load("another-password").unwrap();
+            assert!(ui::recover(&words, "пароль").is_err());
+            ui::recover(&words, PW).unwrap();
+            ui::load(PW).unwrap();
+        });
+    }
+
+    #[test]
+    fn ui_backup_and_import_only_new_vaults() {
+        isolated(|| {
+            ui::create(PW, "").unwrap();
+            let first = ui::backup().unwrap();
+            let second = ui::backup().unwrap();
+            assert_ne!(first, second);
+            let other = first.with_file_name("test-other-20251231-000000.blk");
+            std::fs::copy(&first, &other).unwrap();
+            assert_eq!(ui::backups(), vec![second, first.clone()]);
+            assert!(ui::import(&first, "../bad", PW).is_err());
+            assert!(ui::import(&first, "restored", "wrong").is_err());
+            assert!(!vault_exists("restored"));
+            ui::import(&first, "restored", PW).unwrap();
+            assert_eq!(
+                std::fs::read(&first).unwrap(),
+                std::fs::read(vaults_dir().join("restored.blk")).unwrap()
+            );
+            assert!(ui::import(&first, "restored", PW).is_err());
+            assert_eq!(vault_name(), "test");
+            for _ in 0..10 {
+                ui::backup().unwrap();
+            }
+            assert_eq!(ui::backups().len(), 10);
+            assert!(other.exists());
+            rotate_backups(&vault_path()).unwrap();
+            assert!(ui::backups().contains(&vault_path().with_extension("blk.bak1")));
+        });
+    }
+
     fn sample_vault() -> Vault {
         Vault {
             version: 1,
             entries: vec![Entry {
                 id: "abcd".into(),
+                favorite: false,
                 name: "тест".into(),
                 kind: "password".into(),
                 secret: "hunter2-секрет".into(),

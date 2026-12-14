@@ -7,7 +7,6 @@ mod convert;
 mod menu;
 mod password;
 mod ssh;
-#[allow(dead_code)]
 mod tui;
 mod vault;
 mod wallet;
@@ -22,8 +21,8 @@ use colored::Colorize;
     name = "blackbox",
     version,
     about = "🖤  black-box — интерактивный менеджер паролей, ключей и SSH-доступа",
-    long_about = "🖤  black-box — без аргументов открывается ИНТЕРАКТИВНОЕ меню (основной режим):\n\
-       \x20 blackbox        ← пароли, кошельки, SSH-ключи, хранилище — всё через вопросы\n\n\
+    long_about = "🖤  black-box — без аргументов открывается окно выбора хранилища:\n\
+       \x20 blackbox        ← выбрать или создать базу, затем ввести пароль\n\n\
        В меню:\n\
        • пароли и passphrase (для браузера и личных нужд)\n\
        • крипто-ключи Solana / Bitcoin / Ethereum (можно из мнемоники)\n\
@@ -35,20 +34,10 @@ use colored::Colorize;
        \x20 blackbox gen sol --n 3 --save mykeys\n\
        \x20 blackbox gen ssh --name myvps --out ~/.ssh/keys/myvps.pk --save vps\n\
        \x20 blackbox key <приватник>\n\
-       \\x20 blackbox store ls\\n\
-       \\x20 blackbox --vault team store ls   # именованное хранилище\\n\
-       \\x20 blackbox store recover            # забыл пароль: мнемоника\\n"
+       \x20 blackbox store ls\n\
+       \x20 blackbox store recover            # забыл пароль: мнемоника\n"
 )]
 struct Cli {
-    /// Имя хранилища (файл vaults/<имя>.blk); по умолчанию personal
-    #[arg(
-        long,
-        global = true,
-        default_value = "personal",
-        env = "BLACKBOX_VAULT",
-        value_name = "NAME"
-    )]
-    vault: String,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -285,14 +274,15 @@ enum StoreAction {
 
 fn main() {
     let cli = Cli::parse();
-    if !vault::valid_name(&cli.vault) {
+    if cli.command.is_some()
+        && std::env::var("BLACKBOX_VAULT").is_ok_and(|name| !vault::valid_name(&name))
+    {
         eprintln!(
             "{}",
             "✗ имя хранилища: только буквы, цифры, - и _ (до 40 символов)".red()
         );
         std::process::exit(2);
     }
-    std::env::set_var("BLACKBOX_VAULT", &cli.vault);
     let res = match cli.command {
         None => tui::run(),
         Some(Command::Pw { action }) => cmd_pw(action),

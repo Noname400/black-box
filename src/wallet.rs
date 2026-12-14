@@ -55,21 +55,7 @@ pub fn generate(coin: &str, opts: GenOpts) -> Result<()> {
 
     let mut saved: Vec<String> = Vec::new();
     for i in 0..n {
-        let (seed32, path_label): ([u8; 32], Option<String>) = match seed64 {
-            Some(sd) => {
-                let path_str = opts
-                    .path
-                    .clone()
-                    .unwrap_or_else(|| bip32::default_path(&coin, i));
-                let path = bip32::parse_path(&path_str)?;
-                let xk = bip32::derive_from_seed(&sd, &path, &coin)?;
-                (xk.secret, Some(path_str))
-            }
-            None => (random_secret(&coin)?, None),
-        };
-
-        let mut info = convert::info_from_seed32(&seed32, &coin, None)?;
-        info.path = path_label;
+        let info = wallet_info(&coin, i, seed64.as_ref(), opts.path.as_deref())?;
         if n > 1 {
             println!("{}", format!("  [{}/{}]", i + 1, n).dimmed());
         }
@@ -103,6 +89,27 @@ pub fn generate(coin: &str, opts: GenOpts) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub(crate) fn wallet_info(
+    coin: &str,
+    index: usize,
+    seed: Option<&[u8; 64]>,
+    path: Option<&str>,
+) -> Result<convert::WalletInfo> {
+    let (secret, path) = match seed {
+        Some(seed) => {
+            let path = path
+                .map(str::to_owned)
+                .unwrap_or_else(|| bip32::default_path(coin, index));
+            let key = bip32::derive_from_seed(seed, &bip32::parse_path(&path)?, coin)?;
+            (key.secret, Some(path))
+        }
+        None => (random_secret(coin)?, None),
+    };
+    let mut info = convert::info_from_seed32(&secret, coin, None)?;
+    info.path = path;
+    Ok(info)
 }
 
 fn random_secret(coin: &str) -> Result<[u8; 32]> {
