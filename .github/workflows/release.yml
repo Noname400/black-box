@@ -1,35 +1,88 @@
 name: Release
-
 on:
+  workflow_dispatch:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
+
+permissions:
+  contents: read
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: blackbox-linux-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: blackbox-macos-aarch64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: blackbox-windows-x86_64
+        os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check version and test
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -jr '.packages[0].version')
+          if [[ $GITHUB_REF_TYPE = tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          cargo test --locked
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y rpm rpm2cpio cpio squashfs-tools
+          cargo build --release --locked
+          bash packaging/linux.sh "$VERSION"
+      - name: Universal macOS app
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked
+          cargo build --release --locked --target x86_64-apple-darwin
+          bash packaging/macos.sh "$VERSION"
+      - name: Portable Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          Push-Location packaging
+          & $rc.FullName blackbox.rc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          cargo rustc --release --locked --bin blackbox -- -C "link-arg=$PWD\packaging\blackbox.res"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/blackbox.exe dist/
+          if ((& .\dist\blackbox.exe --version) -ne "blackbox $env:VERSION") { throw 'Incorrect version' }
+          Compress-Archive -Path dist/blackbox.exe,README.md,LICENSE -DestinationPath dist/blackbox-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: target/${{ matrix.target }}/release/blackbox*
+          name: packages-${{ runner.os }}
+          path: dist/*
           if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Verify downloads
+        run: |
+          python3 tests/release.py dist
+          (cd dist && sha256sum * > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          awk '/^## / {if (++n > 1) exit} n == 1' CHANGELOG.md > notes.md
+          awk '/^## Установка/ {show=1} /^### Сборка/ {exit} show' README.md >> notes.md
+      - name: Publish tagged build
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Black Box $GITHUB_REF_NAME" --notes-file notes.md dist/*

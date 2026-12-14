@@ -1,5 +1,9 @@
 # black-box
 
+[**Windows · EXE**](https://github.com/Noname400/black-box/releases/latest/download/blackbox.exe) · [**macOS · DMG**](https://github.com/Noname400/black-box/releases/latest/download/BlackBox.dmg) · [**Linux · DEB**](https://github.com/Noname400/black-box/releases/latest/download/blackbox-amd64.deb) · [**RPM**](https://github.com/Noname400/black-box/releases/latest/download/blackbox-x86_64.rpm) · [**AppImage**](https://github.com/Noname400/black-box/releases/latest/download/blackbox-x86_64.AppImage) · [**SHA-256**](https://github.com/Noname400/black-box/releases/latest/download/SHA256SUMS.txt)
+
+[Как установить](#установка) · [Все файлы релиза](https://github.com/Noname400/black-box/releases/latest)
+
 Консольный менеджер секретов на Rust: генератор паролей и passphrase, генератор крипто-ключей Solana / Bitcoin / Ethereum (в том числе из общей BIP39-мнемоники), SSH-ключи ed25519, конвертер приватников между форматами и зашифрованное хранилище.
 
 ![Список записей и карточка избранного API-ключа со скрытым значением](docs/screenshots/records.png)
@@ -33,10 +37,24 @@
 
 ## Установка
 
-Работает на **macOS, Linux и Windows**. Чистый Rust: единственная внешняя зависимость — системный буфер обмена (pbcopy / wl-copy / xclip / clip.exe), и она необязательна.
+Для готовых сборок Rust не нужен. Программа работает в терминале. При первом запуске создай базу и сохрани слова восстановления отдельно от неё.
+
+| Система | Что делать после скачивания |
+|---|---|
+| Windows x64 | Запусти `blackbox.exe` двойным щелчком. Установка не нужна. |
+| macOS Apple Silicon и Intel | Открой `BlackBox.dmg`, перетащи **Black Box** в «Программы» и запусти оттуда. Интерфейс откроется в Terminal. |
+| Debian / Ubuntu x86_64 | Открой `.deb` в установщике или выполни `sudo apt install ./blackbox-amd64.deb`. |
+| Fedora x86_64 | Открой `.rpm` в установщике или выполни `sudo dnf install ./blackbox-x86_64.rpm`. |
+| Linux x86_64 без установки | В терминале: `chmod +x blackbox-x86_64.AppImage`, затем `./blackbox-x86_64.AppImage`. Без FUSE добавь `--appimage-extract-and-run`. |
+
+После установки DEB или RPM открой **Black Box** из меню приложений или введи `blackbox-vault`. В примерах ниже замени `blackbox` на `blackbox-vault`, если установил DEB или RPM. Для копирования на Linux нужен `wl-copy` или `xclip`.
+
+Сборки не подписаны сертификатом издателя. ОС может предупредить или заблокировать запуск. Сверь SHA-256 с файлом релиза. Если не доверяешь сборке, собери программу из исходников.
+
+### Сборка из исходников
 
 ```sh
-cargo install --path .
+cargo install --path . --force
 # или
 cargo build --release && ./target/release/blackbox
 ```

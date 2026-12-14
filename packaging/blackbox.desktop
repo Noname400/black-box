@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Black Box
+Exec=blackbox-vault
+Icon=blackbox-vault
+Terminal=true
+Categories=Utility;Security;

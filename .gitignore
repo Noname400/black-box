@@ -1,4 +1,4 @@
 /target
-Cargo.lock
+/dist
 .DS_Store
 *.blk.tmp
